@@ -31,8 +31,74 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      - name: Ensure Android NDK and CMake
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          NDK_VERSION="27.2.12479018"
+          CMAKE_VERSION="3.22.1"
+
+          if [ ! -d "$SDK_ROOT/ndk/$NDK_VERSION" ] || [ ! -d "$SDK_ROOT/cmake/$CMAKE_VERSION" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+          fi
+          if [ ! -d "$SDK_ROOT/ndk/$NDK_VERSION" ]; then
+            "$SDKMANAGER" --install "ndk;$NDK_VERSION"
+          fi
+          if [ ! -d "$SDK_ROOT/cmake/$CMAKE_VERSION" ]; then
+            "$SDKMANAGER" --install "cmake;$CMAKE_VERSION"
+          fi
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "NDK_VERSION=$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Cache LibreDWG (arm64-v8a)
+        id: cache-libredwg
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/libredwg-android-arm64
+          key: libredwg-0.13.4-android-arm64-v8a-ndk-27.2.12479018-v1
+
+      - name: Build LibreDWG (arm64-v8a)
+        if: steps.cache-libredwg.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          INSTALL_PREFIX="${{ runner.temp }}/libredwg-android-arm64"
+          SRC_DIR="${{ runner.temp }}/libredwg-src"
+          BUILD_DIR="${{ runner.temp }}/libredwg-build"
+          rm -rf "$SRC_DIR" "$BUILD_DIR" "$INSTALL_PREFIX"
+          git clone --depth 1 --branch 0.13.4 https://github.com/LibreDWG/libredwg.git "$SRC_DIR"
+          cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLIBREDWG_LIBONLY=ON \
+            -DLIBREDWG_DISABLE_WRITE=ON \
+            -DENABLE_LTO=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_PREFIX="$INSTALL_PREFIX"
+          cmake --build "$BUILD_DIR" --target install --parallel
+
+      - name: Export LibreDWG paths
+        run: |
+          INSTALL_PREFIX="${{ runner.temp }}/libredwg-android-arm64"
+          LIB_PATH="$(find "$INSTALL_PREFIX" -name 'libredwg.a' | head -n 1)"
+          if [ -z "$LIB_PATH" ] || [ ! -f "$INSTALL_PREFIX/include/dwg.h" ]; then
+            echo "ERROR: LibreDWG headers or libredwg.a missing under $INSTALL_PREFIX" >&2
+            ls -laR "$INSTALL_PREFIX" || true
+            exit 1
+          fi
+          echo "LIBREDWG_INCLUDE_DIR=$INSTALL_PREFIX/include" >> "$GITHUB_ENV"
+          echo "LIBREDWG_LIBRARY=$LIB_PATH" >> "$GITHUB_ENV"
+
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: |
+          ./gradlew assembleDebug --stacktrace \
+            -PenableNativeDwg=true \
+            -PenableLibreDwg=ON \
+            -PdwgAbiFilters=arm64-v8a \
+            -PlibredwgIncludeDir="$LIBREDWG_INCLUDE_DIR" \
+            -PlibredwgLibrary="$LIBREDWG_LIBRARY"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4

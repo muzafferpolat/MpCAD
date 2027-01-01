@@ -72,15 +72,41 @@ class CadCoreEngineTest {
   }
 
   @Test
-  fun libreDwgReader_returnsFileTooLargeAboveThreshold() = runTest {
+  fun libreDwgReader_allows88MbSheetAndRejectsAbove120Mb() = runTest {
+    val size88Mb = (88.36 * 1024.0 * 1024.0).toLong()
+    val ac1021 = "AC1021\u0000\u0000\u0000\u0000".toByteArray(Charsets.US_ASCII)
+    val ac1021Result = LibreDwgNativeReader().read(
+      ByteArrayInputStream(ac1021),
+      "statik_88mb.dwg",
+      "content://dwg/88mb_2007",
+      size88Mb,
+    )
+    assertTrue(ac1021Result is DwgParseResult.UnsupportedOrFailed)
+    assertEquals(
+      DwgErrorCode.UNSUPPORTED_VERSION,
+      (ac1021Result as DwgParseResult.UnsupportedOrFailed).errorCode,
+    )
+
     val ac1032 = "AC1032\u0000\u0000\u0000\u0000".toByteArray(Charsets.US_ASCII)
-    val result = LibreDwgNativeReader().read(
+    val ac1032TooLarge = LibreDwgNativeReader().read(
       ByteArrayInputStream(ac1032),
       "dev_pafta.dwg",
       "content://dwg/large",
-      50L * 1024L * 1024L,
+      125L * 1024L * 1024L,
     )
-    assertTrue(result is DwgParseResult.FileTooLarge)
+    assertTrue(ac1032TooLarge is DwgParseResult.FileTooLarge)
+    assertEquals(
+      LibreDwgNativeReader.DEFAULT_MAX_DIRECT_BYTES,
+      (ac1032TooLarge as DwgParseResult.FileTooLarge).maxSupportedBytes,
+    )
+
+    val customLimitResult = LibreDwgNativeReader(maxFileSizeBytes = 10L * 1024L * 1024L).read(
+      ByteArrayInputStream(ac1032),
+      "orta_pafta.dwg",
+      "content://dwg/custom",
+      12L * 1024L * 1024L,
+    )
+    assertTrue(customLimitResult is DwgParseResult.FileTooLarge)
   }
 
   @Test

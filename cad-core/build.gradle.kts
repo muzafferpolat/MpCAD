@@ -3,6 +3,13 @@ plugins {
 }
 
 val enableNativeDwg = providers.gradleProperty("enableNativeDwg").orNull == "true"
+val enableLibreDwg = providers.gradleProperty("enableLibreDwg").orNull ?: "OFF"
+val libredwgIncludeDir = providers.gradleProperty("libredwgIncludeDir").orNull.orEmpty()
+val libredwgLibrary = providers.gradleProperty("libredwgLibrary").orNull.orEmpty()
+val dwgAbiFilters = (providers.gradleProperty("dwgAbiFilters").orNull ?: "arm64-v8a")
+  .split(",")
+  .map { it.trim() }
+  .filter { it.isNotEmpty() }
 
 android {
   namespace = "com.paftacad.cadcore"
@@ -13,12 +20,20 @@ android {
     consumerProguardFiles("consumer-rules.pro")
 
     if (enableNativeDwg) {
+      ndk {
+        abiFilters += dwgAbiFilters
+      }
       externalNativeBuild {
         cmake {
           cppFlags += listOf("-std=c++17", "-fexceptions")
-          arguments += listOf(
-            "-DENABLE_LIBREDWG=${providers.gradleProperty("enableLibreDwg").orNull ?: "OFF"}",
-          )
+          val cmakeArgs = mutableListOf("-DENABLE_LIBREDWG=$enableLibreDwg")
+          if (libredwgIncludeDir.isNotEmpty()) {
+            cmakeArgs += "-DLIBREDWG_INCLUDE_DIR=$libredwgIncludeDir"
+          }
+          if (libredwgLibrary.isNotEmpty()) {
+            cmakeArgs += "-DLIBREDWG_LIBRARY=$libredwgLibrary"
+          }
+          arguments += cmakeArgs
         }
       }
     }

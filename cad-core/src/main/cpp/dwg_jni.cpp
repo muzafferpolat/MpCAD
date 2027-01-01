@@ -37,6 +37,76 @@ enum class ErrorCode : jint {
 };
 
 constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+constexpr int64_t kDefaultMaxFileSizeBytes = 120LL * 1024LL * 1024LL;  // 120 MB default cap
+constexpr int32_t kMaxStreamedEntities = 250000;  // Protects JVM heap on large static sheets
+
+/**
+ * Converts a C string to a JVM jstring while replacing invalid UTF-8 bytes so Android CheckJNI
+ * does not abort on legacy CAD encodings.
+ */
+jstring SafeNewJString(JNIEnv* env, const char* input) {
+  if (!input || input[0] == '\0') {
+    return env->NewStringUTF("");
+  }
+  std::string clean;
+  clean.reserve(std::strlen(input));
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(input);
+  while (*p != '\0') {
+    if (*p < 0x80) {
+      clean.push_back(static_cast<char>(*p));
+      ++p;
+    } else if ((*p & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+      clean.push_back(static_cast<char>(p[0]));
+      clean.push_back(static_cast<char>(p[1]));
+      p += 2;
+    } else if ((*p & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+      clean.push_back(static_cast<char>(p[0]));
+      clean.push_back(static_cast<char>(p[1]));
+      clean.push_back(static_cast<char>(p[2]));
+      p += 3;
+    } else if ((*p & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+      clean.push_back(static_cast<char>(p[0]));
+      clean.push_back(static_cast<char>(p[1]));
+      clean.push_back(static_cast<char>(p[2]));
+      clean.push_back(static_cast<char>(p[3]));
+      p += 4;
+    } else {
+      clean.push_back('?');
+      ++p;
+    }
+  }
+  return env->NewStringUTF(clean.c_str());
+}
+
+#if defined(HAVE_LIBREDWG) && HAVE_LIBREDWG
+const char* ResolveLayerName(const Dwg_Object_Entity* ent) {
+  if (ent && ent->layer && ent->layer->obj) {
+    const Dwg_Object* layerObj = ent->layer->obj;
+    if (layerObj->fixedtype == DWG_TYPE_LAYER &&
+        layerObj->tio.object &&
+        layerObj->tio.object->tio.LAYER &&
+        layerObj->tio.object->tio.LAYER->name &&
+        layerObj->tio.object->tio.LAYER->name[0] != '\0') {
+      return layerObj->tio.object->tio.LAYER->name;
+    }
+  }
+  return "0";
+}
+
+const char* ResolveBlockName(const Dwg_Entity_INSERT* ins) {
+  if (ins && ins->block_header && ins->block_header->obj) {
+    const Dwg_Object* blkObj = ins->block_header->obj;
+    if (blkObj->fixedtype == DWG_TYPE_BLOCK_HEADER &&
+        blkObj->tio.object &&
+        blkObj->tio.object->tio.BLOCK_HEADER &&
+        blkObj->tio.object->tio.BLOCK_HEADER->name &&
+        blkObj->tio.object->tio.BLOCK_HEADER->name[0] != '\0') {
+      return blkObj->tio.object->tio.BLOCK_HEADER->name;
+    }
+  }
+  return "INSERT";
+}
+#endif
 
 ErrorCode ValidateMagicHeader(const char* magic, size_t len) {
   if (len < 6 || std::strncmp(magic, "AC10", 4) != 0) {
@@ -104,16 +174,21 @@ struct SinkMethods {
 
 /**
  * Isolated LibreDWG C API wrapper. All GPL-3.0 `dwg_*` calls stay strictly inside this function.
+ * Streams only essential layers & geometry (LINE, LWPOLYLINE, ARC, CIRCLE, TEXT, MTEXT, INSERT)
+ * to keep memory usage bounded on large (up to 120 MB) structural drawings.
  */
 ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes, jobject sinkObj) {
+  const int64_t effectiveMaxBytes = maxBytes > 0 ? maxBytes : kDefaultMaxFileSizeBytes;
   char magic[7] = {};
   int64_t fileSize = 0;
   ErrorCode headerIo = ReadFileHeader(filePath, magic, fileSize);
   if (headerIo != ErrorCode::Ok) {
     return headerIo;
   }
-  if (fileSize > maxBytes) {
-    LOGW("DWG file exceeds max direct size (%lld > %lld)", static_cast<long long>(fileSize), static_cast<long long>(maxBytes));
+  if (fileSize > effectiveMaxBytes) {
+    LOGW("DWG file exceeds max direct size (%lld > %lld)",
+         static_cast<long long>(fileSize),
+         static_cast<long long>(effectiveMaxBytes));
     return ErrorCode::FileTooLarge;
   }
   ErrorCode versionStatus = ValidateMagicHeader(magic, 6);
@@ -136,33 +211,65 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
     return ErrorCode::ParseFailed;
   }
 
-  const char* defaultLayerCStr = "0";
+  jstring defaultLayerName = env->NewStringUTF("0");
+  int32_t streamedEntities = 0;
+  bool hitMemoryOrJniError = false;
+
   for (BITCODE_BL i = 0; i < dwg.num_objects; ++i) {
     const Dwg_Object& obj = dwg.object[i];
-    if (obj.supertype == DWG_SUPERTYPE_OBJECT && obj.type == DWG_TYPE_LAYER) {
-      const Dwg_Object_LAYER* layer = obj.tio.object->tio.LAYER;
-      if (layer && layer->name) {
-        jstring name = env->NewStringUTF(layer->name);
-        jint color = static_cast<jint>(layer->color.index);
-        jboolean isVisible = static_cast<jboolean>(layer->off == 0);
-        jboolean isFrozen = static_cast<jboolean>(layer->frozen != 0);
-        env->CallVoidMethod(sinkObj, methods.onLayer, name, color, isVisible, isFrozen);
-        env->DeleteLocalRef(name);
+    if (obj.supertype == DWG_SUPERTYPE_OBJECT && obj.fixedtype == DWG_TYPE_LAYER) {
+      if (obj.tio.object && obj.tio.object->tio.LAYER) {
+        const Dwg_Object_LAYER* layer = obj.tio.object->tio.LAYER;
+        if (layer->name) {
+          jstring name = SafeNewJString(env, layer->name);
+          jint color = static_cast<jint>(layer->color.index);
+          jboolean isVisible = static_cast<jboolean>(layer->off == 0);
+          jboolean isFrozen = static_cast<jboolean>(layer->frozen != 0);
+          env->CallVoidMethod(sinkObj, methods.onLayer, name, color, isVisible, isFrozen);
+          env->DeleteLocalRef(name);
+          if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            hitMemoryOrJniError = true;
+            break;
+          }
+        }
       }
       continue;
     }
 
-    if (obj.supertype != DWG_SUPERTYPE_ENTITY || !obj.tio.entity) continue;
-    const Dwg_Object_Entity* ent = obj.tio.entity;
-    jint aciColor = static_cast<jint>(ent->color.index);
-    jstring layerName = env->NewStringUTF(defaultLayerCStr);
+    if (streamedEntities >= kMaxStreamedEntities) {
+      continue;
+    }
 
-    switch (obj.type) {
+    if (obj.supertype != DWG_SUPERTYPE_ENTITY || !obj.tio.entity) continue;
+
+    // Filter strictly to required geometry types before allocating JNI strings.
+    switch (obj.fixedtype) {
+      case DWG_TYPE_LINE:
+      case DWG_TYPE_LWPOLYLINE:
+      case DWG_TYPE_ARC:
+      case DWG_TYPE_CIRCLE:
+      case DWG_TYPE_TEXT:
+      case DWG_TYPE_MTEXT:
+      case DWG_TYPE_INSERT:
+        break;
+      default:
+        continue;
+    }
+
+    const Dwg_Object_Entity* ent = obj.tio.entity;
+    const jint aciColor = static_cast<jint>(ent->color.index);
+    const char* rawLayer = ResolveLayerName(ent);
+    const bool customLayer = (rawLayer[0] != '0' || rawLayer[1] != '\0');
+    jstring layerName = customLayer ? SafeNewJString(env, rawLayer) : defaultLayerName;
+
+    switch (obj.fixedtype) {
       case DWG_TYPE_LINE: {
         const Dwg_Entity_LINE* line = ent->tio.LINE;
         if (line) {
           env->CallVoidMethod(sinkObj, methods.onLine, layerName, aciColor,
                               line->start.x, line->start.y, line->end.x, line->end.y);
+          ++streamedEntities;
         }
         break;
       }
@@ -181,6 +288,7 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
             jboolean closed = static_cast<jboolean>((pl->flag & 0x200) != 0);
             env->CallVoidMethod(sinkObj, methods.onPolyline, layerName, aciColor, arr, closed);
             env->DeleteLocalRef(arr);
+            ++streamedEntities;
           }
         }
         break;
@@ -191,6 +299,7 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
           env->CallVoidMethod(sinkObj, methods.onArc, layerName, aciColor,
                               arc->center.x, arc->center.y, arc->radius,
                               arc->start_angle * kRadToDeg, arc->end_angle * kRadToDeg);
+          ++streamedEntities;
         }
         break;
       }
@@ -199,39 +308,69 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
         if (c) {
           env->CallVoidMethod(sinkObj, methods.onCircle, layerName, aciColor,
                               c->center.x, c->center.y, c->radius);
+          ++streamedEntities;
         }
         break;
       }
       case DWG_TYPE_TEXT: {
         const Dwg_Entity_TEXT* txt = ent->tio.TEXT;
-        if (txt && txt->text_value) {
-          jstring val = env->NewStringUTF(txt->text_value);
+        if (txt && txt->text_value && txt->text_value[0] != '\0') {
+          jstring val = SafeNewJString(env, txt->text_value);
           env->CallVoidMethod(sinkObj, methods.onText, layerName, aciColor,
                               txt->ins_pt.x, txt->ins_pt.y, txt->height,
                               txt->rotation * kRadToDeg, val);
           env->DeleteLocalRef(val);
+          ++streamedEntities;
+        }
+        break;
+      }
+      case DWG_TYPE_MTEXT: {
+        const Dwg_Entity_MTEXT* mtxt = ent->tio.MTEXT;
+        if (mtxt && mtxt->text && mtxt->text[0] != '\0') {
+          jstring val = SafeNewJString(env, mtxt->text);
+          const double rotDeg = std::atan2(mtxt->x_axis_dir.y, mtxt->x_axis_dir.x) * kRadToDeg;
+          env->CallVoidMethod(sinkObj, methods.onText, layerName, aciColor,
+                              mtxt->ins_pt.x, mtxt->ins_pt.y, mtxt->text_height,
+                              rotDeg, val);
+          env->DeleteLocalRef(val);
+          ++streamedEntities;
         }
         break;
       }
       case DWG_TYPE_INSERT: {
         const Dwg_Entity_INSERT* ins = ent->tio.INSERT;
         if (ins) {
-          jstring blk = env->NewStringUTF("INSERT");
+          jstring blk = SafeNewJString(env, ResolveBlockName(ins));
           env->CallVoidMethod(sinkObj, methods.onInsert, layerName, aciColor, blk,
                               ins->ins_pt.x, ins->ins_pt.y,
                               ins->scale.x, ins->scale.y, ins->rotation * kRadToDeg);
           env->DeleteLocalRef(blk);
+          ++streamedEntities;
         }
         break;
       }
       default:
         break;
     }
-    env->DeleteLocalRef(layerName);
+
+    if (customLayer) {
+      env->DeleteLocalRef(layerName);
+    }
+
+    if (env->ExceptionCheck()) {
+      LOGE("JNI exception while streaming DWG entity %d", streamedEntities);
+      env->ExceptionClear();
+      hitMemoryOrJniError = true;
+      break;
+    }
+  }
+
+  if (defaultLayerName) {
+    env->DeleteLocalRef(defaultLayerName);
   }
 
   dwg_free(&dwg);
-  return ErrorCode::Ok;
+  return hitMemoryOrJniError ? ErrorCode::OutOfMemory : ErrorCode::Ok;
 #else
   (void)env;
   (void)sinkObj;

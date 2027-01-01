@@ -14,6 +14,7 @@ import com.paftacad.cadcore.CadDocument
 import com.paftacad.cadcore.CadFormat
 import com.paftacad.cadcore.DwgParseResult
 import com.paftacad.cadcore.DwgReaderRegistry
+import com.paftacad.cadcore.DwgVersion
 import com.paftacad.cadcore.ParseProgress
 import com.paftacad.cadcore.PointD
 import com.paftacad.cadcore.SampleDxfGenerator
@@ -217,12 +218,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     activeParseJob = viewModelScope.launch {
       _loading.value = LoadingState(displayName)
       try {
-        val stream = withContext(Dispatchers.IO) {
-          app.contentResolver.openInputStream(uri)
-        } ?: throw IllegalStateException("DWG akışı açılamadı.")
-
         val reader = DwgReaderRegistry.activeReader()
-        when (val result = reader.read(stream, displayName, uri.toString(), fileSize)) {
+        val result: DwgParseResult = if (reader.supportsNativeGeometry && fileSize <= reader.maxFileSizeBytes) {
+          val tempDir = File(app.cacheDir, "dwg_tmp").apply { mkdirs() }
+          val tempFile = File.createTempFile("mpcad_", ".dwg", tempDir)
+          try {
+            val (headerBytes, copiedBytes) = withContext(Dispatchers.IO) {
+              val stream = app.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("DWG akışı açılamadı.")
+              stream.use { input ->
+                val header = ByteArray(32)
+                val firstRead = input.read(header)
+                val headerSlice = if (firstRead > 0) header.copyOf(firstRead) else ByteArray(0)
+                val magic = if (firstRead >= 6) String(header, 0, 6, Charsets.US_ASCII) else ""
+                val shouldCopyBody = magic.startsWith("AC10") && DwgVersion.fromHeader(magic).supportsDirectFallback
+                var total = firstRead.coerceAtLeast(0).toLong()
+                if (shouldCopyBody) {
+                  FileOutputStream(tempFile).use { output ->
+                    output.write(header, 0, firstRead)
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                      val n = input.read(buf)
+                      if (n <= 0) break
+                      total += n
+                      if (total > reader.maxFileSizeBytes) break
+                      output.write(buf, 0, n)
+                    }
+                  }
+                }
+                headerSlice to total
+              }
+            }
+            val effectiveSize = maxOf(fileSize, copiedBytes)
+            reader.readFile(tempFile.absolutePath, displayName, uri.toString(), effectiveSize, headerBytes)
+          } finally {
+            runCatching { tempFile.delete() }
+          }
+        } else {
+          val stream = withContext(Dispatchers.IO) {
+            app.contentResolver.openInputStream(uri)
+          } ?: throw IllegalStateException("DWG akışı açılamadı.")
+          reader.read(stream, displayName, uri.toString(), fileSize)
+        }
+        when (result) {
           is DwgParseResult.Success -> {
             recordRecent(
               uriString = uri.toString(),

@@ -363,17 +363,19 @@ class LibreDwgNativeReader(
   }
 
   companion object {
-    const val DEFAULT_MAX_DIRECT_BYTES: Long = 25L * 1024L * 1024L // 25 MB safety cap
+    /** Configurable direct native DWG safety limit (120 MB) to allow 88 MB+ structural sheets. */
+    const val DEFAULT_MAX_DIRECT_BYTES: Long = 120L * 1024L * 1024L
   }
 }
 
 /**
  * Default pure-Kotlin GPL-free DWG header inspector kept in `:cad-core`.
  */
-class DefaultDwgInspector : DwgReader {
+class DefaultDwgInspector(
+  override val maxFileSizeBytes: Long = LibreDwgNativeReader.DEFAULT_MAX_DIRECT_BYTES,
+) : DwgReader {
   override val adapterName: String = "MpCAD DWG Header Inspector (GPL-Free)"
   override val supportsNativeGeometry: Boolean = false
-  override val maxFileSizeBytes: Long = LibreDwgNativeReader.DEFAULT_MAX_DIRECT_BYTES
 
   override suspend fun read(
     inputStream: InputStream,
