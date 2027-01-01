@@ -79,6 +79,7 @@ class CadViewportController {
         is CadEntity.Circle -> listOf(e.center)
         is CadEntity.Arc -> listOf(e.center)
         is CadEntity.Point -> listOf(e.location)
+        is CadEntity.Insert -> listOf(e.position)
         else -> emptyList()
       }
       for (p in pts) {

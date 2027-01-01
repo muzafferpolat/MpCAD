@@ -12,7 +12,7 @@ import com.example.data.RecentFileEntity
 import com.example.data.UserSettings
 import com.paftacad.cadcore.CadDocument
 import com.paftacad.cadcore.CadFormat
-import com.paftacad.cadcore.DwgInspectionResult
+import com.paftacad.cadcore.DwgParseResult
 import com.paftacad.cadcore.DwgReaderRegistry
 import com.paftacad.cadcore.ParseProgress
 import com.paftacad.cadcore.PointD
@@ -41,7 +41,7 @@ sealed class AppScreen {
   data object Home : AppScreen()
   data class DxfViewer(val document: CadDocument) : AppScreen()
   data class PdfViewer(val uri: Uri, val displayName: String) : AppScreen()
-  data class DwgWarning(val inspection: DwgInspectionResult.UnsupportedFormat) : AppScreen()
+  data class DwgWarning(val result: DwgParseResult) : AppScreen()
 }
 
 data class LoadingState(
@@ -223,22 +223,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val reader = DwgReaderRegistry.activeReader()
         when (val result = reader.read(stream, displayName, uri.toString(), fileSize)) {
-          is DwgInspectionResult.Supported -> {
-            presentDocument(result.document)
-          }
-          is DwgInspectionResult.UnsupportedFormat -> {
+          is DwgParseResult.Success -> {
             recordRecent(
               uriString = uri.toString(),
               displayName = displayName,
               format = "DWG",
               sizeBytes = fileSize,
-              summary = "${result.rawHeaderCode} • Dönüştürme gerekli",
+              summary = "${result.rawHeaderCode} • ${result.entityCounts.totalEntities} nesne • Native",
+              isSample = false,
+            )
+            presentDocument(result.document)
+          }
+          is DwgParseResult.UnsupportedOrFailed -> {
+            recordRecent(
+              uriString = uri.toString(),
+              displayName = displayName,
+              format = "DWG",
+              sizeBytes = fileSize,
+              summary = "${result.rawHeaderCode} • ${result.errorCode.label}",
               isSample = false,
             )
             _screen.value = AppScreen.DwgWarning(result)
           }
-          is DwgInspectionResult.Corrupted -> {
-            _errorBanner.value = result.reason
+          is DwgParseResult.FileTooLarge -> {
+            recordRecent(
+              uriString = uri.toString(),
+              displayName = displayName,
+              format = "DWG",
+              sizeBytes = fileSize,
+              summary = "${result.rawHeaderCode} • Boyut sınırı aşıldı",
+              isSample = false,
+            )
+            _screen.value = AppScreen.DwgWarning(result)
+          }
+          is DwgParseResult.Corrupted -> {
+            _errorBanner.value = "${result.reason} (${result.errorCode.label})"
           }
         }
       } catch (e: Throwable) {

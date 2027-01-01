@@ -239,6 +239,25 @@ sealed class CadEntity {
     override val isFineDetail: Boolean = true
     override val bounds: RectD = RectD(location.x, location.y, location.x, location.y)
   }
+
+  data class Insert(
+    override val id: Int,
+    override val layer: String,
+    override val colorIndex: Int,
+    val blockName: String,
+    val position: PointD,
+    val scaleX: Double = 1.0,
+    val scaleY: Double = 1.0,
+    val rotationDeg: Double = 0.0,
+    override val isFineDetail: Boolean = false,
+  ) : CadEntity() {
+    override val bounds: RectD = RectD(
+      minX = position.x - 10.0,
+      minY = position.y - 10.0,
+      maxX = position.x + 10.0,
+      maxY = position.y + 10.0,
+    )
+  }
 }
 
 data class CadLayer(

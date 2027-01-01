@@ -26,7 +26,6 @@ class CadCoreEngineTest {
       assertEquals("AC1027", doc.metadata.dxfVersion)
       assertEquals(CadUnit.MILLIMETERS, doc.metadata.units)
 
-      // Viewport culling check: querying only first 4m bay should return fewer entities than full doc
       val bayQuery = doc.spatialIndex.query(RectD(0.0, 0.0, 4000.0, 2200.0))
       assertTrue("Bay query must return entities", bayQuery.isNotEmpty())
       assertTrue(
@@ -39,20 +38,49 @@ class CadCoreEngineTest {
   }
 
   @Test
-  fun dwgInspector_identifiesAc1032VersionHonestly() = runTest {
+  fun libreDwgReader_reportsNativeDisabledForAc1032() = runTest {
     val fakeDwg = "AC1032\u0000\u0000\u0000\u0000\u0001\u0002\u0003\u0004\u0005\u0006".toByteArray(Charsets.US_ASCII)
-    val result = DefaultDwgInspector().read(
+    val result = LibreDwgNativeReader().read(
       ByteArrayInputStream(fakeDwg),
       "statik_temel.dwg",
       "content://dwg/1",
       fakeDwg.size.toLong(),
     )
 
-    assertTrue(result is DwgInspectionResult.UnsupportedFormat)
-    val unsupported = result as DwgInspectionResult.UnsupportedFormat
+    assertTrue(result is DwgParseResult.UnsupportedOrFailed)
+    val unsupported = result as DwgParseResult.UnsupportedOrFailed
     assertEquals(DwgVersion.R2018, unsupported.version)
     assertEquals("AC1032", unsupported.rawHeaderCode)
-    assertFalse(DefaultDwgInspector().supportsNativeGeometry)
+    assertEquals(DwgErrorCode.NATIVE_LIBRARY_DISABLED, unsupported.errorCode)
+    assertFalse(LibreDwgNativeReader().supportsNativeGeometry)
+  }
+
+  @Test
+  fun libreDwgReader_returnsUnsupportedVersionForAc1021() = runTest {
+    val ac1021 = "AC1021\u0000\u0000\u0000\u0000\u0001\u0002".toByteArray(Charsets.US_ASCII)
+    val result = LibreDwgNativeReader().read(
+      ByteArrayInputStream(ac1021),
+      "eski_2007.dwg",
+      "content://dwg/2007",
+      ac1021.size.toLong(),
+    )
+
+    assertTrue(result is DwgParseResult.UnsupportedOrFailed)
+    val unsupported = result as DwgParseResult.UnsupportedOrFailed
+    assertEquals(DwgVersion.R2007, unsupported.version)
+    assertEquals(DwgErrorCode.UNSUPPORTED_VERSION, unsupported.errorCode)
+  }
+
+  @Test
+  fun libreDwgReader_returnsFileTooLargeAboveThreshold() = runTest {
+    val ac1032 = "AC1032\u0000\u0000\u0000\u0000".toByteArray(Charsets.US_ASCII)
+    val result = LibreDwgNativeReader().read(
+      ByteArrayInputStream(ac1032),
+      "dev_pafta.dwg",
+      "content://dwg/large",
+      50L * 1024L * 1024L,
+    )
+    assertTrue(result is DwgParseResult.FileTooLarge)
   }
 
   @Test
@@ -64,6 +92,33 @@ class CadCoreEngineTest {
       "content://dwg/2",
       garbage.size.toLong(),
     )
-    assertTrue(result is DwgInspectionResult.Corrupted)
+    assertTrue(result is DwgParseResult.Corrupted)
+    assertEquals(DwgErrorCode.CORRUPT_HEADER, (result as DwgParseResult.Corrupted).errorCode)
+  }
+
+  @Test
+  fun sinkBuilder_assemblesAllSupportedDwgEntityTypes() {
+    val sink = CadDocumentSinkBuilder("sample.dwg", "file://sample.dwg", 1024L)
+    sink.onLayer("KOLON", 4, isVisible = true, isFrozen = false)
+    sink.onLine("KOLON", 4, 0.0, 0.0, 1000.0, 0.0)
+    sink.onPolyline("KOLON", 4, doubleArrayOf(0.0, 0.0, 500.0, 0.0, 500.0, 500.0), true)
+    sink.onArc("KOLON", 2, 100.0, 100.0, 50.0, 0.0, 90.0)
+    sink.onCircle("KOLON", 1, 200.0, 200.0, 40.0)
+    sink.onText("KOLON", 7, 10.0, 20.0, 50.0, 0.0, "S101")
+    sink.onInsert("KOLON", 3, "KOLON_BLOK", 250.0, 250.0, 1.0, 1.0, 0.0)
+
+    val counts = sink.counts()
+    assertEquals(1, counts.lines)
+    assertEquals(1, counts.polylines)
+    assertEquals(1, counts.arcs)
+    assertEquals(1, counts.circles)
+    assertEquals(1, counts.texts)
+    assertEquals(1, counts.inserts)
+    assertEquals(6, counts.totalEntities)
+
+    val doc = sink.buildDocument(parseDurationMs = 12L)
+    assertEquals(CadFormat.DWG, doc.format)
+    assertEquals(6, doc.metadata.entityCount)
+    assertTrue(doc.layers.containsKey("KOLON"))
   }
 }

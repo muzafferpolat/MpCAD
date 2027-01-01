@@ -185,13 +185,13 @@ class MainActivity : ComponentActivity() {
 
             is AppScreen.DwgWarning -> {
               DwgWarningScreen(
-                inspection = active.inspection,
+                parseResult = active.result,
                 onBack = viewModel::goHome,
                 onOpenConvertedDxfOrPdf = {
                   openConvertedLauncher.launch(arrayOf("application/pdf", "application/dxf", "image/vnd.dxf", "*/*"))
                 },
-                onShareToExternalConverter = { uriStr ->
-                  shareUri(Uri.parse(uriStr), "application/acad", active.inspection.fileName)
+                onShareToExternalConverter = { uriStr, fileName ->
+                  shareUri(Uri.parse(uriStr), "application/acad", fileName)
                 },
               )
             }

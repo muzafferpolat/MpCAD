@@ -45,18 +45,83 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.ui.components.formatBytes
-import com.paftacad.cadcore.DwgInspectionResult
-import com.paftacad.cadcore.DwgReaderRegistry
+import com.paftacad.cadcore.DefaultDwgInspector
+import com.paftacad.cadcore.DwgErrorCode
+import com.paftacad.cadcore.DwgNativeBridge
+import com.paftacad.cadcore.DwgParseResult
 
 @Composable
 fun DwgWarningScreen(
-  inspection: DwgInspectionResult.UnsupportedFormat,
+  parseResult: DwgParseResult,
   onBack: () -> Unit,
   onOpenConvertedDxfOrPdf: () -> Unit,
-  onShareToExternalConverter: (String) -> Unit,
+  onShareToExternalConverter: (String, String) -> Unit,
 ) {
   BackHandler(onBack = onBack)
   val colors = MaterialTheme.colorScheme
+
+  val fileName: String
+  val sourceUri: String
+  val versionText: String
+  val rawHeaderCode: String
+  val hexPreview: String
+  val fileSizeBytes: Long
+  val errorCode: DwgErrorCode
+  val headerTitle: String
+  val reason: String
+  val adapterName: String
+  val licenseNote: String
+  val recommendedActions: List<String>
+
+  when (parseResult) {
+    is DwgParseResult.UnsupportedOrFailed -> {
+      fileName = parseResult.fileName
+      sourceUri = parseResult.sourceUri
+      rawHeaderCode = parseResult.rawHeaderCode
+      versionText = "${parseResult.rawHeaderCode} (${parseResult.version.releaseLabel})"
+      hexPreview = parseResult.headerHexPreview
+      fileSizeBytes = parseResult.fileSizeBytes
+      errorCode = parseResult.errorCode
+      headerTitle = when (parseResult.errorCode) {
+        DwgErrorCode.UNSUPPORTED_VERSION -> "DWG Sürümü Desteklenmiyor"
+        DwgErrorCode.NATIVE_LIBRARY_DISABLED -> "Native LibreDWG Etkin Değil"
+        else -> "Doğrudan DWG Okunamadı"
+      }
+      reason = parseResult.reason
+      adapterName = parseResult.adapterName
+      licenseNote = parseResult.licenseNote
+      recommendedActions = parseResult.recommendedActions
+    }
+    is DwgParseResult.FileTooLarge -> {
+      fileName = parseResult.fileName
+      sourceUri = parseResult.sourceUri
+      rawHeaderCode = parseResult.rawHeaderCode
+      versionText = "${parseResult.rawHeaderCode} (${parseResult.version.releaseLabel})"
+      hexPreview = parseResult.headerHexPreview
+      fileSizeBytes = parseResult.fileSizeBytes
+      errorCode = DwgErrorCode.FILE_TOO_LARGE
+      headerTitle = "DWG Dosyası Çok Büyük (${formatBytes(parseResult.maxSupportedBytes)} Üstü)"
+      reason = parseResult.reason
+      adapterName = parseResult.adapterName
+      licenseNote = DefaultDwgInspector.LICENSE_NOTE
+      recommendedActions = parseResult.recommendedActions
+    }
+    is DwgParseResult.Corrupted -> {
+      fileName = parseResult.fileName
+      sourceUri = ""
+      rawHeaderCode = "—"
+      versionText = "Geçersiz / Bozuk Başlık"
+      hexPreview = "—"
+      fileSizeBytes = 0L
+      errorCode = parseResult.errorCode
+      headerTitle = "DWG Başlığı Okunamadı"
+      reason = parseResult.reason
+      adapterName = "MpCAD DWG Köprüsü"
+      licenseNote = DefaultDwgInspector.LICENSE_NOTE
+      recommendedActions = DefaultDwgInspector.DEFAULT_RECOMMENDATIONS
+    }
+    is DwgParseResult.Success -> return
+  }
 
   Box(
     modifier = Modifier
@@ -119,17 +184,30 @@ fun DwgWarningScreen(
           Spacer(Modifier.width(14.dp))
           Column {
             Text(
-              text = "Doğrudan DWG Geometrisi Desteklenmiyor",
+              text = headerTitle,
               style = MaterialTheme.typography.titleMedium,
               color = colors.onSecondaryContainer,
               fontWeight = FontWeight.Bold,
             )
             Spacer(Modifier.height(6.dp))
             Text(
-              text = inspection.reason,
+              text = reason,
               style = MaterialTheme.typography.bodyMedium,
               color = colors.onSecondaryContainer.copy(alpha = 0.9f),
             )
+            Spacer(Modifier.height(8.dp))
+            Surface(
+              shape = RoundedCornerShape(8.dp),
+              color = colors.secondary.copy(alpha = 0.2f),
+            ) {
+              Text(
+                text = "HATA KODU: ${errorCode.name} (${errorCode.nativeCode})",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSecondaryContainer,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              )
+            }
           }
         }
       }
@@ -145,19 +223,20 @@ fun DwgWarningScreen(
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           Text(
-            text = "Okunan İkili Başlık (Magic Header)",
+            text = "DWG Okuyucu & Başlık Telemetrisi",
             style = MaterialTheme.typography.titleSmall,
             color = colors.primary,
           )
-          MetaRow("Dosya", inspection.fileName)
-          MetaRow("Sürüm Kodu", "${inspection.rawHeaderCode} (${inspection.version.releaseLabel})")
-          MetaRow("Boyut", formatBytes(inspection.fileSizeBytes))
-          MetaRow("İlk 16 Bayt (Hex)", inspection.headerHexPreview)
-          MetaRow("Aktif Adaptör", DwgReaderRegistry.activeReader().adapterName)
+          MetaRow("Dosya", fileName)
+          MetaRow("Sürüm Kodu", versionText)
+          if (fileSizeBytes > 0L) MetaRow("Boyut", formatBytes(fileSizeBytes))
+          if (rawHeaderCode != "—") MetaRow("İlk 16 Bayt (Hex)", hexPreview)
+          MetaRow("Aktif Adaptör", adapterName)
+          MetaRow("Native JNI Köprüsü", DwgNativeBridge.backendVersion())
         }
       }
 
-      // Primary actions
+      // Primary actions preserved
       Button(
         onClick = onOpenConvertedDxfOrPdf,
         modifier = Modifier
@@ -172,17 +251,19 @@ fun DwgWarningScreen(
         Text("Dönüştürülmüş DXF / PDF ile Aç", style = MaterialTheme.typography.labelLarge)
       }
 
-      OutlinedButton(
-        onClick = { onShareToExternalConverter(inspection.sourceUri) },
-        modifier = Modifier
-          .fillMaxWidth()
-          .height(48.dp)
-          .testTag("share_dwg_external_button"),
-        shape = RoundedCornerShape(14.dp),
-      ) {
-        Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(8.dp))
-        Text("Harici Dönüştürücüye Gönder")
+      if (sourceUri.isNotBlank()) {
+        OutlinedButton(
+          onClick = { onShareToExternalConverter(sourceUri, fileName) },
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .testTag("share_dwg_external_button"),
+          shape = RoundedCornerShape(14.dp),
+        ) {
+          Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(Modifier.width(8.dp))
+          Text("Harici Dönüştürücüye Gönder")
+        }
       }
 
       // Recommendations Card
@@ -209,7 +290,7 @@ fun DwgWarningScreen(
               color = colors.onSurface,
             )
           }
-          inspection.recommendedActions.forEachIndexed { idx, tip ->
+          recommendedActions.forEachIndexed { idx, tip ->
             Row(verticalAlignment = Alignment.Top) {
               Text(
                 text = "${idx + 1}.",
@@ -246,13 +327,13 @@ fun DwgWarningScreen(
           Spacer(Modifier.width(12.dp))
           Column {
             Text(
-              text = "Modüler Lisans Sınırı (GPL-Free)",
+              text = "İzole LibreDWG JNI Mimarisi",
               style = MaterialTheme.typography.titleSmall,
               color = colors.onSurface,
             )
             Spacer(Modifier.height(4.dp))
             Text(
-              text = inspection.licenseNote,
+              text = licenseNote,
               style = MaterialTheme.typography.bodyMedium,
               color = colors.onSurfaceVariant,
             )

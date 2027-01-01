@@ -215,6 +215,14 @@ class VectorPdfExporter {
               val py = toPageY(entity.location.y)
               canvas.drawCircle(px, py, 0.8f, strokePaint)
             }
+            is CadEntity.Insert -> {
+              val px = toPageX(entity.position.x)
+              val py = toPageY(entity.position.y)
+              val r = 2.4f
+              canvas.drawLine(px - r, py, px + r, py, strokePaint)
+              canvas.drawLine(px, py - r, px, py + r, strokePaint)
+              canvas.drawCircle(px, py, r * 0.6f, strokePaint)
+            }
           }
           pageEntities++
         }

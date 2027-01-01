@@ -296,6 +296,16 @@ class CadGlRenderer(
             builder.addSegment(px - half, py, px + half, py)
             builder.addSegment(px, py - half, px, py + half)
           }
+          is CadEntity.Insert -> {
+            val r = (7.0 / ppu).toFloat()
+            val px = (entity.position.x - cx).toFloat()
+            val py = (entity.position.y - cy).toFloat()
+            // Diamond anchor marker for block insertion point
+            builder.addSegment(px, py + r, px + r, py)
+            builder.addSegment(px + r, py, px, py - r)
+            builder.addSegment(px, py - r, px - r, py)
+            builder.addSegment(px - r, py, px, py + r)
+          }
           is CadEntity.Text -> Unit
         }
         visibleCount++
