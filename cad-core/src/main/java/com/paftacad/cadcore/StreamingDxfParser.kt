@@ -1,0 +1,536 @@
+package com.paftacad.cadcore
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.io.BufferedReader
+import java.io.InputStream
+import java.io.InputStreamReader
+import kotlin.math.max
+
+data class ParseProgress(
+  val bytesRead: Long,
+  val totalBytes: Long,
+  val entitiesParsed: Int,
+  val layersFound: Int,
+  val currentSection: String,
+)
+
+/**
+ * Streaming ASCII DXF parser running on Dispatchers.IO.
+ * Reads group-code/value pairs sequentially with a 64 KB buffer — never loads the entire file
+ * string into RAM at once.
+ */
+class StreamingDxfParser(
+  private val maxEntityLimit: Int = 250_000,
+) {
+  suspend fun parse(
+    inputStream: InputStream,
+    displayName: String,
+    sourceUri: String,
+    fileSizeBytes: Long = 0L,
+    onProgress: ((ParseProgress) -> Unit)? = null,
+  ): CadDocument = withContext(Dispatchers.IO) {
+    val startNs = System.nanoTime()
+    val layers = linkedMapOf<String, CadLayer>()
+    layers["0"] = CadLayer(name = "0", aciColor = 7, isVisible = true)
+
+    val layerCounts = hashMapOf<String, Int>()
+    val entities = ArrayList<CadEntity>(2048)
+    val warnings = ArrayList<String>()
+
+    var dxfVersion = "AC1015"
+    var insUnitsCode = 4 // Default millimeters for Turkish structural CAD
+    var globalBounds = RectD.EMPTY
+    var bytesRead = 0L
+    var lastProgressReportNs = startNs
+    var entityIdCounter = 1
+    var isTruncated = false
+
+    val reader = BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8), 64 * 1024)
+    reader.use { br ->
+      var currentSection = ""
+      var pendingHeaderVar = ""
+
+      // Active entity state
+      var entityType = ""
+      var layerName = "0"
+      var colorIndex = 256
+      var x1 = 0.0; var y1 = 0.0
+      var x2 = 0.0; var y2 = 0.0
+      var radius = 0.0
+      var startAngle = 0.0; var endAngle = 360.0
+      var textHeight = 120.0
+      var textValue = ""
+      var rotationDeg = 0.0
+      var polyClosed = false
+      var polyPoints: ArrayList<PointD>? = null
+      var pendingPolyX: Double? = null
+      var inLegacyPolyline = false
+      var legacyPolyLayer = "0"
+      var legacyPolyColor = 256
+      var legacyPolyClosed = false
+      var legacyPolyPoints: ArrayList<PointD>? = null
+
+      // Active LAYER table entry state
+      var inLayerEntry = false
+      var tableType = ""
+      var pendingLayerName = ""
+      var pendingLayerColor = 7
+      var pendingLayerFlags = 0
+
+      // Hatch boundary state (lightweight line approximation)
+      var hatchLines: ArrayList<Pair<PointD, PointD>>? = null
+      var hatchPrevX: Double? = null
+      var hatchPrevY: Double? = null
+
+      fun commitLayerIfPending() {
+        if (inLayerEntry && pendingLayerName.isNotEmpty()) {
+          val isOff = pendingLayerColor < 0
+          val isFrozen = (pendingLayerFlags and 1) != 0
+          layers[pendingLayerName] = CadLayer(
+            name = pendingLayerName,
+            aciColor = kotlin.math.abs(pendingLayerColor).coerceIn(1, 255),
+            isVisible = !isOff && !isFrozen,
+            entityCount = layerCounts[pendingLayerName] ?: 0,
+            isFrozen = isFrozen,
+          )
+        }
+        inLayerEntry = false
+        pendingLayerName = ""
+        pendingLayerColor = 7
+        pendingLayerFlags = 0
+      }
+
+      fun recordEntity(entity: CadEntity) {
+        if (entities.size >= maxEntityLimit) {
+          isTruncated = true
+          return
+        }
+        entities.add(entity)
+        layerCounts[entity.layer] = (layerCounts[entity.layer] ?: 0) + 1
+        if (entity.layer !in layers) {
+          layers[entity.layer] = CadLayer(name = entity.layer, aciColor = 7, isVisible = true)
+        }
+        if (!entity.bounds.isEmpty &&
+          entity.bounds.minX.isFinite() &&
+          entity.bounds.minY.isFinite() &&
+          entity.bounds.maxX.isFinite() &&
+          entity.bounds.maxY.isFinite()
+        ) {
+          globalBounds = globalBounds.union(entity.bounds)
+        }
+      }
+
+      fun isFineLayer(name: String): Boolean {
+        val upper = name.uppercase()
+        return upper.contains("TARAMA") ||
+          upper.contains("HATCH") ||
+          upper.contains("ETRIYE") ||
+          upper.contains("STIRRUP") ||
+          upper.contains("DETAY")
+      }
+
+      fun flushPendingVertex() {
+        val px = pendingPolyX
+        if (px != null && polyPoints != null) {
+          polyPoints!!.add(PointD(px, y1))
+          pendingPolyX = null
+        }
+      }
+
+      fun commitEntityIfPending() {
+        if (entityType.isEmpty()) return
+        val fine = isFineLayer(layerName)
+        when (entityType) {
+          "LINE" -> {
+            val entity = CadEntity.Line(
+              id = entityIdCounter++,
+              layer = layerName,
+              colorIndex = colorIndex,
+              start = PointD(x1, y1),
+              end = PointD(x2, y2),
+              isFineDetail = fine,
+            )
+            recordEntity(entity)
+          }
+          "LWPOLYLINE" -> {
+            flushPendingVertex()
+            val pts = polyPoints
+            if (pts != null && pts.size >= 2) {
+              recordEntity(
+                CadEntity.Polyline(
+                  id = entityIdCounter++,
+                  layer = layerName,
+                  colorIndex = colorIndex,
+                  points = pts,
+                  closed = polyClosed,
+                  isFineDetail = fine,
+                ),
+              )
+            }
+          }
+          "POLYLINE" -> {
+            inLegacyPolyline = true
+            legacyPolyLayer = layerName
+            legacyPolyColor = colorIndex
+            legacyPolyClosed = polyClosed
+            legacyPolyPoints = ArrayList()
+          }
+          "VERTEX" -> {
+            if (inLegacyPolyline) {
+              legacyPolyPoints?.add(PointD(x1, y1))
+            }
+          }
+          "SEQEND" -> {
+            if (inLegacyPolyline) {
+              val pts = legacyPolyPoints
+              if (pts != null && pts.size >= 2) {
+                recordEntity(
+                  CadEntity.Polyline(
+                    id = entityIdCounter++,
+                    layer = legacyPolyLayer,
+                    colorIndex = legacyPolyColor,
+                    points = pts,
+                    closed = legacyPolyClosed,
+                    isFineDetail = isFineLayer(legacyPolyLayer),
+                  ),
+                )
+              }
+              inLegacyPolyline = false
+              legacyPolyPoints = null
+            }
+          }
+          "CIRCLE" -> {
+            if (radius > 0.0) {
+              recordEntity(
+                CadEntity.Circle(
+                  id = entityIdCounter++,
+                  layer = layerName,
+                  colorIndex = colorIndex,
+                  center = PointD(x1, y1),
+                  radius = radius,
+                  isFineDetail = fine,
+                ),
+              )
+            }
+          }
+          "ARC" -> {
+            if (radius > 0.0) {
+              recordEntity(
+                CadEntity.Arc(
+                  id = entityIdCounter++,
+                  layer = layerName,
+                  colorIndex = colorIndex,
+                  center = PointD(x1, y1),
+                  radius = radius,
+                  startAngleDeg = startAngle,
+                  endAngleDeg = endAngle,
+                  isFineDetail = fine,
+                ),
+              )
+            }
+          }
+          "TEXT", "MTEXT" -> {
+            val cleaned = cleanMText(textValue)
+            if (cleaned.isNotBlank()) {
+              recordEntity(
+                CadEntity.Text(
+                  id = entityIdCounter++,
+                  layer = layerName,
+                  colorIndex = colorIndex,
+                  position = PointD(x1, y1),
+                  height = max(textHeight, 10.0),
+                  text = cleaned,
+                  rotationDeg = rotationDeg,
+                  isFineDetail = true,
+                ),
+              )
+            }
+          }
+          "POINT" -> {
+            recordEntity(
+              CadEntity.Point(
+                id = entityIdCounter++,
+                layer = layerName,
+                colorIndex = colorIndex,
+                location = PointD(x1, y1),
+              ),
+            )
+          }
+          "SOLID" -> {
+            val pts = listOf(PointD(x1, y1), PointD(x2, y2), PointD(x1, y2))
+            recordEntity(
+              CadEntity.Polyline(
+                id = entityIdCounter++,
+                layer = layerName,
+                colorIndex = colorIndex,
+                points = pts,
+                closed = true,
+                isFineDetail = true,
+              ),
+            )
+          }
+          "HATCH" -> {
+            hatchLines?.forEach { (s, e) ->
+              recordEntity(
+                CadEntity.HatchLine(
+                  id = entityIdCounter++,
+                  layer = layerName,
+                  colorIndex = colorIndex,
+                  start = s,
+                  end = e,
+                ),
+              )
+            }
+          }
+        }
+        entityType = ""
+        layerName = "0"
+        colorIndex = 256
+        x1 = 0.0; y1 = 0.0; x2 = 0.0; y2 = 0.0
+        radius = 0.0; startAngle = 0.0; endAngle = 360.0
+        textHeight = 120.0; textValue = ""; rotationDeg = 0.0
+        polyClosed = false; polyPoints = null; pendingPolyX = null
+        hatchLines = null; hatchPrevX = null; hatchPrevY = null
+      }
+
+      var lineCount = 0
+      while (true) {
+        val codeLine = br.readLine() ?: break
+        val valueLine = br.readLine() ?: break
+        bytesRead += codeLine.length + valueLine.length + 2L
+        lineCount += 2
+
+        if (lineCount % 1024 == 0) {
+          currentCoroutineContext().ensureActive()
+          val nowNs = System.nanoTime()
+          if (onProgress != null && nowNs - lastProgressReportNs > 60_000_000L) {
+            lastProgressReportNs = nowNs
+            onProgress(
+              ParseProgress(
+                bytesRead = bytesRead,
+                totalBytes = fileSizeBytes,
+                entitiesParsed = entities.size,
+                layersFound = layers.size,
+                currentSection = currentSection.ifEmpty { "BAŞLIK" },
+              ),
+            )
+          }
+        }
+
+        val code = codeLine.trim().toIntOrNull() ?: continue
+        val value = valueLine.trim()
+
+        if (code == 0) {
+          when (currentSection) {
+            "TABLES" -> {
+              commitLayerIfPending()
+              when (value) {
+                "ENDSEC" -> {
+                  currentSection = ""
+                  tableType = ""
+                }
+                "TABLE" -> tableType = ""
+                "ENDTAB" -> tableType = ""
+                "LAYER" -> inLayerEntry = (tableType == "LAYER")
+              }
+            }
+            "ENTITIES" -> {
+              commitEntityIfPending()
+              if (value == "ENDSEC") {
+                currentSection = ""
+              } else {
+                entityType = value
+                if (value == "LWPOLYLINE") {
+                  polyPoints = ArrayList(8)
+                } else if (value == "HATCH") {
+                  hatchLines = ArrayList(16)
+                }
+              }
+            }
+            else -> {
+              if (value == "ENDSEC") {
+                currentSection = ""
+              } else if (value == "EOF") {
+                break
+              }
+            }
+          }
+          continue
+        }
+
+        if (code == 2 && currentSection.isEmpty()) {
+          currentSection = value.uppercase()
+          continue
+        }
+
+        when (currentSection) {
+          "HEADER" -> {
+            if (code == 9) {
+              pendingHeaderVar = value.uppercase()
+            } else {
+              when (pendingHeaderVar) {
+                "\$ACADVER" -> if (code == 1) dxfVersion = value
+                "\$INSUNITS" -> if (code == 70) insUnitsCode = value.toIntOrNull() ?: insUnitsCode
+              }
+            }
+          }
+          "TABLES" -> {
+            if (!inLayerEntry && code == 2) {
+              tableType = value.uppercase()
+            } else if (inLayerEntry) {
+              when (code) {
+                2 -> pendingLayerName = value
+                62 -> pendingLayerColor = value.toIntOrNull() ?: 7
+                70 -> pendingLayerFlags = value.toIntOrNull() ?: 0
+              }
+            }
+          }
+          "ENTITIES" -> {
+            when (code) {
+              8 -> layerName = value.ifEmpty { "0" }
+              62 -> colorIndex = value.toIntOrNull() ?: 256
+              10 -> {
+                val v = value.toDoubleOrNull() ?: 0.0
+                if (entityType == "LWPOLYLINE") {
+                  flushPendingVertex()
+                  pendingPolyX = v
+                } else if (entityType == "HATCH") {
+                  hatchPrevX = v
+                } else {
+                  x1 = v
+                }
+              }
+              20 -> {
+                val v = value.toDoubleOrNull() ?: 0.0
+                if (entityType == "LWPOLYLINE") {
+                  val px = pendingPolyX
+                  if (px != null) {
+                    polyPoints?.add(PointD(px, v))
+                    pendingPolyX = null
+                  }
+                } else if (entityType == "HATCH") {
+                  val px = hatchPrevX
+                  if (px != null) {
+                    hatchPrevY = v
+                  }
+                } else {
+                  y1 = v
+                }
+              }
+              11 -> {
+                val v = value.toDoubleOrNull() ?: 0.0
+                if (entityType == "HATCH") {
+                  val sx = hatchPrevX; val sy = hatchPrevY
+                  if (sx != null && sy != null) {
+                    x2 = v
+                  }
+                } else {
+                  x2 = v
+                }
+              }
+              21 -> {
+                val v = value.toDoubleOrNull() ?: 0.0
+                if (entityType == "HATCH") {
+                  val sx = hatchPrevX; val sy = hatchPrevY
+                  if (sx != null && sy != null) {
+                    hatchLines?.add(PointD(sx, sy) to PointD(x2, v))
+                    hatchPrevX = null; hatchPrevY = null
+                  }
+                } else {
+                  y2 = v
+                }
+              }
+              40 -> {
+                val v = value.toDoubleOrNull() ?: 0.0
+                if (entityType == "TEXT" || entityType == "MTEXT") textHeight = v
+                else radius = v
+              }
+              50 -> {
+                val v = value.toDoubleOrNull() ?: 0.0
+                if (entityType == "TEXT" || entityType == "MTEXT") rotationDeg = v
+                else startAngle = v
+              }
+              51 -> endAngle = value.toDoubleOrNull() ?: 360.0
+              70 -> {
+                val flag = value.toIntOrNull() ?: 0
+                if (entityType == "LWPOLYLINE" || entityType == "POLYLINE") {
+                  polyClosed = (flag and 1) != 0
+                }
+              }
+              1, 3 -> {
+                if (entityType == "TEXT" || entityType == "MTEXT") {
+                  textValue += value
+                }
+              }
+            }
+          }
+        }
+      }
+
+      commitLayerIfPending()
+      commitEntityIfPending()
+    }
+
+    if (isTruncated) {
+      warnings.add("Dosya bellek güvenliği nedeniyle $maxEntityLimit nesne sınırında kesildi.")
+    }
+
+    val finalizedLayers = layers.mapValues { (name, layer) ->
+      layer.copy(entityCount = layerCounts[name] ?: 0)
+    }
+
+    val safeBounds = if (globalBounds.isEmpty) RectD(0.0, 0.0, 20000.0, 2500.0) else globalBounds
+    val spatialIndex = Quadtree(safeBounds, entities)
+    val unit = CadUnit.fromDxfCode(insUnitsCode)
+    val durationMs = (System.nanoTime() - startNs) / 1_000_000L
+
+    onProgress?.invoke(
+      ParseProgress(
+        bytesRead = max(bytesRead, fileSizeBytes),
+        totalBytes = max(bytesRead, fileSizeBytes),
+        entitiesParsed = entities.size,
+        layersFound = finalizedLayers.size,
+        currentSection = "TAMAMLANDI",
+      ),
+    )
+
+    CadDocument(
+      name = displayName,
+      sourceUri = sourceUri,
+      format = CadFormat.DXF,
+      bounds = safeBounds,
+      layers = finalizedLayers,
+      entities = entities,
+      spatialIndex = spatialIndex,
+      metadata = CadMetadata(
+        dxfVersion = dxfVersion,
+        fileSizeBytes = if (fileSizeBytes > 0L) fileSizeBytes else bytesRead,
+        entityCount = entities.size,
+        parseDurationMs = durationMs,
+        units = unit,
+        widthMeters = safeBounds.width * unit.metersPerUnit,
+        heightMeters = safeBounds.height * unit.metersPerUnit,
+        isTruncated = isTruncated,
+        warnings = warnings,
+        quadtreeStats = spatialIndex.stats,
+      ),
+    )
+  }
+
+  private fun cleanMText(raw: String): String {
+    return raw
+      .replace("\\P", " ")
+      .replace("\\p", " ")
+      .replace("%%C", "Ø")
+      .replace("%%c", "Ø")
+      .replace("%%D", "°")
+      .replace("%%P", "±")
+      .replace(Regex("\\\\[A-Za-z][^;]*;"), "")
+      .replace("{", "")
+      .replace("}", "")
+      .trim()
+  }
+}

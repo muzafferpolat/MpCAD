@@ -1,0 +1,6 @@
+{
+  "name": "MpCAD",
+  "description": "Yüksek performanslı 20m statik yapı paftası (DXF, DWG, vektörel PDF) görüntüleyici ve dönüştürücü.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

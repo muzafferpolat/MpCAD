@@ -1,0 +1,282 @@
+package com.paftacad.cadcore
+
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+data class PointD(val x: Double, val y: Double) {
+  fun distanceTo(other: PointD): Double {
+    val dx = other.x - x
+    val dy = other.y - y
+    return sqrt(dx * dx + dy * dy)
+  }
+}
+
+data class RectD(
+  val minX: Double,
+  val minY: Double,
+  val maxX: Double,
+  val maxY: Double,
+) {
+  val width: Double get() = max(0.0, maxX - minX)
+  val height: Double get() = max(0.0, maxY - minY)
+  val centerX: Double get() = (minX + maxX) * 0.5
+  val centerY: Double get() = (minY + maxY) * 0.5
+  val isEmpty: Boolean get() = maxX < minX || maxY < minY
+
+  fun intersects(other: RectD): Boolean {
+    return maxX >= other.minX &&
+      minX <= other.maxX &&
+      maxY >= other.minY &&
+      minY <= other.maxY
+  }
+
+  fun contains(x: Double, y: Double): Boolean {
+    return x >= minX && x <= maxX && y >= minY && y <= maxY
+  }
+
+  fun expand(margin: Double): RectD {
+    return RectD(minX - margin, minY - margin, maxX + margin, maxY + margin)
+  }
+
+  fun union(other: RectD): RectD {
+    if (isEmpty) return other
+    if (other.isEmpty) return this
+    return RectD(
+      minX = min(minX, other.minX),
+      minY = min(minY, other.minY),
+      maxX = max(maxX, other.maxX),
+      maxY = max(maxY, other.maxY),
+    )
+  }
+
+  fun unionPoint(x: Double, y: Double): RectD {
+    if (isEmpty) return RectD(x, y, x, y)
+    return RectD(
+      minX = min(minX, x),
+      minY = min(minY, y),
+      maxX = max(maxX, x),
+      maxY = max(maxY, y),
+    )
+  }
+
+  fun maxSpan(): Double = max(abs(maxX - minX), abs(maxY - minY))
+
+  companion object {
+    val EMPTY = RectD(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY)
+
+    fun fromPoints(points: List<PointD>): RectD {
+      if (points.isEmpty()) return EMPTY
+      var minX = Double.POSITIVE_INFINITY
+      var minY = Double.POSITIVE_INFINITY
+      var maxX = Double.NEGATIVE_INFINITY
+      var maxY = Double.NEGATIVE_INFINITY
+      for (p in points) {
+        if (p.x < minX) minX = p.x
+        if (p.y < minY) minY = p.y
+        if (p.x > maxX) maxX = p.x
+        if (p.y > maxY) maxY = p.y
+      }
+      return RectD(minX, minY, maxX, maxY)
+    }
+  }
+}
+
+enum class CadFormat(val extension: String, val displayLabel: String) {
+  DXF("dxf", "DXF"),
+  DWG("dwg", "DWG"),
+  PDF("pdf", "PDF"),
+  UNKNOWN("", "Dosya");
+
+  companion object {
+    fun fromFileName(name: String): CadFormat {
+      val ext = name.substringAfterLast('.', "").lowercase()
+      return entries.firstOrNull { it.extension.isNotEmpty() && it.extension == ext } ?: UNKNOWN
+    }
+  }
+}
+
+enum class CadUnit(val code: Int, val symbol: String, val metersPerUnit: Double) {
+  UNITLESS(0, "birim", 1.0),
+  INCHES(1, "in", 0.0254),
+  FEET(2, "ft", 0.3048),
+  MILLIMETERS(4, "mm", 0.001),
+  CENTIMETERS(5, "cm", 0.01),
+  METERS(6, "m", 1.0);
+
+  fun formatDistance(worldDistance: Double, displayUnit: CadUnit = this): String {
+    val meters = worldDistance * metersPerUnit
+    val converted = meters / displayUnit.metersPerUnit
+    return when (displayUnit) {
+      METERS -> String.format("%.3f m", converted)
+      CENTIMETERS -> String.format("%.1f cm", converted)
+      MILLIMETERS -> String.format("%.0f mm", converted)
+      INCHES -> String.format("%.2f in", converted)
+      FEET -> String.format("%.3f ft", converted)
+      UNITLESS -> String.format("%.2f", converted)
+    }
+  }
+
+  companion object {
+    fun fromDxfCode(code: Int): CadUnit {
+      return entries.firstOrNull { it.code == code } ?: MILLIMETERS
+    }
+  }
+}
+
+sealed class CadEntity {
+  abstract val id: Int
+  abstract val layer: String
+  abstract val colorIndex: Int
+  abstract val bounds: RectD
+  abstract val isFineDetail: Boolean
+
+  data class Line(
+    override val id: Int,
+    override val layer: String,
+    override val colorIndex: Int,
+    val start: PointD,
+    val end: PointD,
+    override val isFineDetail: Boolean = false,
+  ) : CadEntity() {
+    override val bounds: RectD = RectD(
+      minX = min(start.x, end.x),
+      minY = min(start.y, end.y),
+      maxX = max(start.x, end.x),
+      maxY = max(start.y, end.y),
+    )
+  }
+
+  data class Polyline(
+    override val id: Int,
+    override val layer: String,
+    override val colorIndex: Int,
+    val points: List<PointD>,
+    val closed: Boolean = false,
+    override val isFineDetail: Boolean = false,
+  ) : CadEntity() {
+    override val bounds: RectD = RectD.fromPoints(points)
+  }
+
+  data class Circle(
+    override val id: Int,
+    override val layer: String,
+    override val colorIndex: Int,
+    val center: PointD,
+    val radius: Double,
+    override val isFineDetail: Boolean = false,
+  ) : CadEntity() {
+    override val bounds: RectD = RectD(
+      minX = center.x - radius,
+      minY = center.y - radius,
+      maxX = center.x + radius,
+      maxY = center.y + radius,
+    )
+  }
+
+  data class Arc(
+    override val id: Int,
+    override val layer: String,
+    override val colorIndex: Int,
+    val center: PointD,
+    val radius: Double,
+    val startAngleDeg: Double,
+    val endAngleDeg: Double,
+    override val isFineDetail: Boolean = false,
+  ) : CadEntity() {
+    override val bounds: RectD = RectD(
+      minX = center.x - radius,
+      minY = center.y - radius,
+      maxX = center.x + radius,
+      maxY = center.y + radius,
+    )
+  }
+
+  data class Text(
+    override val id: Int,
+    override val layer: String,
+    override val colorIndex: Int,
+    val position: PointD,
+    val height: Double,
+    val text: String,
+    val rotationDeg: Double = 0.0,
+    override val isFineDetail: Boolean = true,
+  ) : CadEntity() {
+    override val bounds: RectD = run {
+      val estimatedWidth = max(height * 0.65 * text.length, height)
+      RectD(
+        minX = position.x,
+        minY = position.y,
+        maxX = position.x + estimatedWidth,
+        maxY = position.y + height * 1.2,
+      )
+    }
+  }
+
+  data class HatchLine(
+    override val id: Int,
+    override val layer: String,
+    override val colorIndex: Int,
+    val start: PointD,
+    val end: PointD,
+  ) : CadEntity() {
+    override val isFineDetail: Boolean = true
+    override val bounds: RectD = RectD(
+      minX = min(start.x, end.x),
+      minY = min(start.y, end.y),
+      maxX = max(start.x, end.x),
+      maxY = max(start.y, end.y),
+    )
+  }
+
+  data class Point(
+    override val id: Int,
+    override val layer: String,
+    override val colorIndex: Int,
+    val location: PointD,
+  ) : CadEntity() {
+    override val isFineDetail: Boolean = true
+    override val bounds: RectD = RectD(location.x, location.y, location.x, location.y)
+  }
+}
+
+data class CadLayer(
+  val name: String,
+  val aciColor: Int = 7,
+  val isVisible: Boolean = true,
+  val entityCount: Int = 0,
+  val isFrozen: Boolean = false,
+)
+
+data class CadMetadata(
+  val dxfVersion: String = "AC1027",
+  val fileSizeBytes: Long = 0L,
+  val entityCount: Int = 0,
+  val parseDurationMs: Long = 0L,
+  val units: CadUnit = CadUnit.MILLIMETERS,
+  val widthMeters: Double = 0.0,
+  val heightMeters: Double = 0.0,
+  val isTruncated: Boolean = false,
+  val warnings: List<String> = emptyList(),
+  val quadtreeStats: QuadtreeStats = QuadtreeStats(0, 0, 0),
+)
+
+data class CadDocument(
+  val name: String,
+  val sourceUri: String,
+  val format: CadFormat,
+  val bounds: RectD,
+  val layers: Map<String, CadLayer>,
+  val entities: List<CadEntity>,
+  val spatialIndex: SpatialIndex,
+  val metadata: CadMetadata,
+) {
+  fun resolveAciColor(entity: CadEntity): Int {
+    return if (entity.colorIndex == 256 || entity.colorIndex == 0) {
+      layers[entity.layer]?.aciColor ?: 7
+    } else {
+      entity.colorIndex
+    }
+  }
+}

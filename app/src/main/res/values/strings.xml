@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">MpCAD</string>
+    <string name="tagline">20m Statik Yapı Paftası Motoru</string>
+    <string name="open_file_cta">Dosya Aç (DXF / DWG / PDF)</string>
+    <string name="open_sample_cta">Örnek 20m Statik Pafta Oluştur</string>
+    <string name="recent_files_title">Son Açılan Dosyalar</string>
+    <string name="empty_recent_title">Henüz pafta açılmadı</string>
+    <string name="empty_recent_subtitle">SAF ile cihazınızdan .dxf, .dwg veya .pdf dosyası seçin ya da motoru test etmek için gerçek bir 20m örnek DXF oluşturun.</string>
+</resources>

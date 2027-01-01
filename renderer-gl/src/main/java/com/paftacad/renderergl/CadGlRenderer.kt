@@ -1,0 +1,417 @@
+package com.paftacad.renderergl
+
+import android.graphics.Color
+import android.opengl.GLES20
+import android.opengl.GLSurfaceView
+import com.paftacad.cadcore.AciColors
+import com.paftacad.cadcore.CadDocument
+import com.paftacad.cadcore.CadEntity
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.log10
+import kotlin.math.pow
+import kotlin.math.sin
+
+/**
+ * OpenGL ES 2.0 CAD Renderer with:
+ * - Origin-shifted float32 vertex upload (eliminates jitter on 20m+ structural strips)
+ * - Quadtree viewport culling (only visible entities are tessellated & uploaded)
+ * - Dynamic Level of Detail (skips fine hatch/sub-pixel geometry when zoomed out)
+ * - Color-batched GL_LINES draw calls for smooth 60fps pan & zoom
+ */
+class CadGlRenderer(
+  private val camera: ViewportCamera,
+  private val onTelemetryUpdate: (RenderTelemetry, CameraSnapshot, List<CadEntity.Text>) -> Unit,
+) : GLSurfaceView.Renderer {
+
+  private var programId: Int = 0
+  private var posHandle: Int = 0
+  private var colorHandle: Int = 0
+  private var scaleHandle: Int = 0
+
+  @Volatile var document: CadDocument? = null
+  @Volatile var visibleLayers: Set<String> = emptySet()
+  @Volatile var darkBackground: Boolean = true
+  @Volatile var showGrid: Boolean = true
+  @Volatile var lodPreference: LodPreference = LodPreference.AUTO
+
+  private val reusableQuery = ArrayList<CadEntity>(4096)
+  private val reusableVisibleTexts = ArrayList<CadEntity.Text>(256)
+  private val colorBuckets = HashMap<Int, FloatArrayBuilder>(16)
+
+  private var vertexBuffer: FloatBuffer = allocateFloatBuffer(64 * 1024)
+  private var lastTelemetryPostMs = 0L
+
+  private class FloatArrayBuilder(initialFloats: Int = 1024) {
+    var data = FloatArray(initialFloats)
+    var size = 0
+
+    fun clear() {
+      size = 0
+    }
+
+    fun addSegment(x1: Float, y1: Float, x2: Float, y2: Float) {
+      if (size + 4 > data.size) {
+        data = data.copyOf(data.size * 2)
+      }
+      data[size++] = x1
+      data[size++] = y1
+      data[size++] = x2
+      data[size++] = y2
+    }
+  }
+
+  override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+    GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+    GLES20.glEnable(GLES20.GL_BLEND)
+    GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+
+    val vertexShaderCode = """
+      attribute vec2 aPosition;
+      uniform vec2 uScale;
+      void main() {
+        gl_Position = vec4(aPosition * uScale, 0.0, 1.0);
+      }
+    """.trimIndent()
+
+    val fragmentShaderCode = """
+      precision mediump float;
+      uniform vec4 uColor;
+      void main() {
+        gl_FragColor = uColor;
+      }
+    """.trimIndent()
+
+    val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexShaderCode)
+    val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentShaderCode)
+    programId = GLES20.glCreateProgram().also { prog ->
+      GLES20.glAttachShader(prog, vs)
+      GLES20.glAttachShader(prog, fs)
+      GLES20.glLinkProgram(prog)
+    }
+    posHandle = GLES20.glGetAttribLocation(programId, "aPosition")
+    colorHandle = GLES20.glGetUniformLocation(programId, "uColor")
+    scaleHandle = GLES20.glGetUniformLocation(programId, "uScale")
+  }
+
+  override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+    GLES20.glViewport(0, 0, width, height)
+    val hadValidSize = camera.viewWidthPx > 0 && camera.viewHeightPx > 0
+    camera.setViewportSize(width, height)
+    val doc = document
+    if (doc != null && !hadValidSize) {
+      camera.fitToBounds(doc.bounds)
+    }
+  }
+
+  override fun onDrawFrame(gl: GL10?) {
+    val frameStartNs = System.nanoTime()
+
+    val bg = if (darkBackground) Color.rgb(11, 17, 24) else Color.rgb(243, 246, 250)
+    GLES20.glClearColor(
+      Color.red(bg) / 255f,
+      Color.green(bg) / 255f,
+      Color.blue(bg) / 255f,
+      1f,
+    )
+    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+    if (programId == 0) return
+
+    val snap = camera.snapshot()
+    if (snap.viewWidthPx <= 0 || snap.viewHeightPx <= 0) return
+
+    GLES20.glUseProgram(programId)
+    val scaleX = (2.0 * snap.pixelsPerUnit / snap.viewWidthPx).toFloat()
+    val scaleY = (2.0 * snap.pixelsPerUnit / snap.viewHeightPx).toFloat()
+    GLES20.glUniform2f(scaleHandle, scaleX, scaleY)
+    GLES20.glEnableVertexAttribArray(posHandle)
+
+    var drawCalls = 0
+    val worldBounds = camera.worldBounds(0.06)
+
+    // 1. Engineering background grid
+    if (showGrid) {
+      val gridColor = if (darkBackground) {
+        Color.argb(38, 92, 132, 172)
+      } else {
+        Color.argb(40, 50, 90, 130)
+      }
+      val gridBuilder = obtainBucket(gridColor)
+      gridBuilder.clear()
+      buildGrid(gridBuilder, worldBounds, snap)
+      if (gridBuilder.size > 0) {
+        drawBucket(gridBuilder, gridColor, 1f)
+        drawCalls++
+      }
+    }
+
+    // 2. Spatial-indexed DXF entities with LOD culling
+    val doc = document
+    var visibleCount = 0
+    val totalCount = doc?.metadata?.entityCount ?: 0
+    val lod = camera.computeLod(lodPreference)
+    reusableVisibleTexts.clear()
+
+    if (doc != null) {
+      val layers = visibleLayers
+      doc.spatialIndex.query(worldBounds, reusableQuery)
+      val minPixelThreshold = when (lod) {
+        LodLevel.OVERVIEW -> 2.4
+        LodLevel.MEDIUM -> 1.1
+        LodLevel.DETAIL -> 0.25
+      }
+      val arcSegments = when (lod) {
+        LodLevel.OVERVIEW -> 10
+        LodLevel.MEDIUM -> 20
+        LodLevel.DETAIL -> 36
+      }
+
+      colorBuckets.forEach { (_, builder) -> builder.clear() }
+      val cx = snap.centerX
+      val cy = snap.centerY
+      val ppu = snap.pixelsPerUnit
+
+      for (i in reusableQuery.indices) {
+        val entity = reusableQuery[i]
+        if (layers.isNotEmpty() && entity.layer !in layers) continue
+
+        // LOD filtering
+        if (lod == LodLevel.OVERVIEW) {
+          if (entity is CadEntity.HatchLine || entity is CadEntity.Point) continue
+          val spanPx = entity.bounds.maxSpan() * ppu
+          if (entity !is CadEntity.Text && spanPx < minPixelThreshold) continue
+        } else if (lod == LodLevel.MEDIUM) {
+          if (entity is CadEntity.HatchLine) {
+            val spanPx = entity.bounds.maxSpan() * ppu
+            if (spanPx < 5.0) continue
+          }
+        }
+
+        if (entity is CadEntity.Text) {
+          val textPxHeight = entity.height * ppu
+          val minTextPx = when (lod) {
+            LodLevel.OVERVIEW -> 9.0
+            LodLevel.MEDIUM -> 6.5
+            LodLevel.DETAIL -> 3.0
+          }
+          if (textPxHeight >= minTextPx && reusableVisibleTexts.size < 160) {
+            reusableVisibleTexts.add(entity)
+          }
+          visibleCount++
+          continue
+        }
+
+        val argb = AciColors.toArgb(doc.resolveAciColor(entity), darkBackground)
+        val builder = obtainBucket(argb)
+
+        when (entity) {
+          is CadEntity.Line -> {
+            builder.addSegment(
+              (entity.start.x - cx).toFloat(),
+              (entity.start.y - cy).toFloat(),
+              (entity.end.x - cx).toFloat(),
+              (entity.end.y - cy).toFloat(),
+            )
+          }
+          is CadEntity.HatchLine -> {
+            builder.addSegment(
+              (entity.start.x - cx).toFloat(),
+              (entity.start.y - cy).toFloat(),
+              (entity.end.x - cx).toFloat(),
+              (entity.end.y - cy).toFloat(),
+            )
+          }
+          is CadEntity.Polyline -> {
+            val pts = entity.points
+            val count = pts.size
+            for (pIdx in 0 until count - 1) {
+              val a = pts[pIdx]
+              val b = pts[pIdx + 1]
+              builder.addSegment(
+                (a.x - cx).toFloat(),
+                (a.y - cy).toFloat(),
+                (b.x - cx).toFloat(),
+                (b.y - cy).toFloat(),
+              )
+            }
+            if (entity.closed && count > 2) {
+              val a = pts[count - 1]
+              val b = pts[0]
+              builder.addSegment(
+                (a.x - cx).toFloat(),
+                (a.y - cy).toFloat(),
+                (b.x - cx).toFloat(),
+                (b.y - cy).toFloat(),
+              )
+            }
+          }
+          is CadEntity.Circle -> {
+            val segs = if (entity.radius * ppu < 6.0) 8 else arcSegments
+            val r = entity.radius
+            val ocx = entity.center.x - cx
+            val ocy = entity.center.y - cy
+            val step = (2.0 * Math.PI) / segs
+            var px = (ocx + r).toFloat()
+            var py = ocy.toFloat()
+            for (s in 1..segs) {
+              val a = s * step
+              val nx = (ocx + cos(a) * r).toFloat()
+              val ny = (ocy + sin(a) * r).toFloat()
+              builder.addSegment(px, py, nx, ny)
+              px = nx
+              py = ny
+            }
+          }
+          is CadEntity.Arc -> {
+            var sweep = entity.endAngleDeg - entity.startAngleDeg
+            if (sweep <= 0.0) sweep += 360.0
+            val segs = (arcSegments * (sweep / 360.0)).toInt().coerceAtLeast(6)
+            val r = entity.radius
+            val ocx = entity.center.x - cx
+            val ocy = entity.center.y - cy
+            val startRad = Math.toRadians(entity.startAngleDeg)
+            val stepRad = Math.toRadians(sweep / segs)
+            var px = (ocx + cos(startRad) * r).toFloat()
+            var py = (ocy + sin(startRad) * r).toFloat()
+            for (s in 1..segs) {
+              val a = startRad + s * stepRad
+              val nx = (ocx + cos(a) * r).toFloat()
+              val ny = (ocy + sin(a) * r).toFloat()
+              builder.addSegment(px, py, nx, ny)
+              px = nx
+              py = ny
+            }
+          }
+          is CadEntity.Point -> {
+            val half = (4.0 / ppu).toFloat()
+            val px = (entity.location.x - cx).toFloat()
+            val py = (entity.location.y - cy).toFloat()
+            builder.addSegment(px - half, py, px + half, py)
+            builder.addSegment(px, py - half, px, py + half)
+          }
+          is CadEntity.Text -> Unit
+        }
+        visibleCount++
+      }
+
+      GLES20.glLineWidth(if (lod == LodLevel.DETAIL) 2.2f else 1.6f)
+      colorBuckets.forEach { (color, builder) ->
+        if (builder.size > 0) {
+          drawBucket(builder, color, if (lod == LodLevel.DETAIL) 2.2f else 1.6f)
+          drawCalls++
+        }
+      }
+    }
+
+    GLES20.glDisableVertexAttribArray(posHandle)
+
+    val frameTimeMs = (System.nanoTime() - frameStartNs) / 1_000_000f
+    val culledPct = if (totalCount > 0) {
+      (((totalCount - visibleCount).coerceAtLeast(0).toDouble() / totalCount) * 100.0).toInt()
+    } else {
+      0
+    }
+
+    val nowMs = System.currentTimeMillis()
+    if (nowMs - lastTelemetryPostMs >= 16L || visibleCount < 500) {
+      lastTelemetryPostMs = nowMs
+      val telemetry = RenderTelemetry(
+        visibleEntityCount = visibleCount,
+        totalEntityCount = totalCount,
+        culledVerticesPercent = culledPct,
+        lodLevel = lod,
+        pixelsPerWorldUnit = snap.pixelsPerUnit,
+        zoomPercent = snap.zoomPercent,
+        frameTimeMs = frameTimeMs,
+        drawCallCount = drawCalls,
+        cameraCenter = com.paftacad.cadcore.PointD(snap.centerX, snap.centerY),
+      )
+      onTelemetryUpdate(telemetry, snap, reusableVisibleTexts.toList())
+    }
+  }
+
+  private fun buildGrid(
+    builder: FloatArrayBuilder,
+    worldBounds: com.paftacad.cadcore.RectD,
+    snap: CameraSnapshot,
+  ) {
+    val targetPxSpacing = 96.0
+    val rawStep = targetPxSpacing / snap.pixelsPerUnit.coerceAtLeast(1e-6)
+    val power = 10.0.pow(floor(log10(rawStep)))
+    val normalized = rawStep / power
+    val step = when {
+      normalized < 2.0 -> power
+      normalized < 5.0 -> 2.0 * power
+      else -> 5.0 * power
+    }
+
+    val cx = snap.centerX
+    val cy = snap.centerY
+    val startX = floor(worldBounds.minX / step) * step
+    val endX = ceil(worldBounds.maxX / step) * step
+    val startY = floor(worldBounds.minY / step) * step
+    val endY = ceil(worldBounds.maxY / step) * step
+
+    var x = startX
+    var guard = 0
+    while (x <= endX && guard++ < 80) {
+      val fx = (x - cx).toFloat()
+      builder.addSegment(fx, (worldBounds.minY - cy).toFloat(), fx, (worldBounds.maxY - cy).toFloat())
+      x += step
+    }
+    var y = startY
+    guard = 0
+    while (y <= endY && guard++ < 80) {
+      val fy = (y - cy).toFloat()
+      builder.addSegment((worldBounds.minX - cx).toFloat(), fy, (worldBounds.maxX - cx).toFloat(), fy)
+      y += step
+    }
+  }
+
+  private fun obtainBucket(argb: Int): FloatArrayBuilder {
+    return colorBuckets.getOrPut(argb) { FloatArrayBuilder(2048) }
+  }
+
+  private fun drawBucket(builder: FloatArrayBuilder, argb: Int, lineWidth: Float) {
+    val floatCount = builder.size
+    if (floatCount <= 0) return
+
+    if (vertexBuffer.capacity() < floatCount) {
+      vertexBuffer = allocateFloatBuffer((floatCount * 1.5f).toInt().coerceAtLeast(64 * 1024))
+    }
+    vertexBuffer.position(0)
+    vertexBuffer.put(builder.data, 0, floatCount)
+    vertexBuffer.position(0)
+
+    GLES20.glLineWidth(lineWidth)
+    GLES20.glUniform4f(
+      colorHandle,
+      Color.red(argb) / 255f,
+      Color.green(argb) / 255f,
+      Color.blue(argb) / 255f,
+      Color.alpha(argb) / 255f,
+    )
+    GLES20.glVertexAttribPointer(posHandle, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+    GLES20.glDrawArrays(GLES20.GL_LINES, 0, floatCount / 2)
+  }
+
+  private fun compileShader(type: Int, code: String): Int {
+    val shader = GLES20.glCreateShader(type)
+    GLES20.glShaderSource(shader, code)
+    GLES20.glCompileShader(shader)
+    return shader
+  }
+
+  private fun allocateFloatBuffer(capacity: Int): FloatBuffer {
+    return ByteBuffer.allocateDirect(capacity * 4)
+      .order(ByteOrder.nativeOrder())
+      .asFloatBuffer()
+  }
+}
