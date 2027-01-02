@@ -356,10 +356,21 @@ class CadCoreEngineTest {
       isSolidFill = true,
       patternName = "SOLID",
       patternAngleDeg = 0.0,
-      patternScale = 1.0,
+      patternScale = 0.0,
       isDouble = false,
     )
-    // Parallel hatch (ANSI31) for wall -> must count as hatch with PARALLEL style
+    // Duplicate SOLID hatch over exact same column/shear wall -> must be deduplicated
+    sink.onHatchBoundary(
+      layer = "PERDE",
+      aciColor = 8,
+      coordsXY = doubleArrayOf(0.0, 0.0, 200.0, 0.0, 200.0, 30.0, 0.0, 30.0),
+      isSolidFill = true,
+      patternName = "SOLID",
+      patternAngleDeg = 0.0,
+      patternScale = 0.0,
+      isDouble = false,
+    )
+    // Pattern hatch (ANSI31) -> preserves exact metadata, renders as BOUNDARY_ONLY (no fake stripes)
     sink.onHatchBoundary(
       layer = "DUVAR",
       aciColor = 7,
@@ -367,18 +378,18 @@ class CadCoreEngineTest {
       isSolidFill = false,
       patternName = "ANSI31",
       patternAngleDeg = 45.0,
-      patternScale = 1.0,
+      patternScale = 2.0,
       isDouble = false,
     )
-    // Cross hatch (AR-CONC) -> must map to CROSS style
+    // Missing pattern name non-solid hatch -> must NOT invent "ANSI31"
     sink.onHatchBoundary(
       layer = "KOLON",
       aciColor = 3,
       coordsXY = doubleArrayOf(700.0, 0.0, 760.0, 0.0, 760.0, 60.0, 700.0, 60.0),
       isSolidFill = false,
-      patternName = "AR-CONC",
+      patternName = "",
       patternAngleDeg = 0.0,
-      patternScale = 1.0,
+      patternScale = 0.0,
       isDouble = false,
     )
     // Exploded boundary loop exceeding 4x EXTMIN/EXTMAX -> must go to hatchSkipped
@@ -389,21 +400,25 @@ class CadCoreEngineTest {
       isSolidFill = true,
       patternName = "SOLID",
       patternAngleDeg = 0.0,
-      patternScale = 1.0,
+      patternScale = 0.0,
       isDouble = false,
     )
 
     val doc = sink.buildDocument(parseDurationMs = 40L, versionLabel = "AC1018")
     assertEquals(1, doc.metadata.solidCount)
     assertEquals(2, doc.metadata.hatchCount)
-    assertEquals(1, doc.metadata.hatchSkippedCount)
+    assertEquals(2, doc.metadata.hatchSkippedCount)
 
     val fills = doc.hatchEntities.filterIsInstance<CadEntity.HatchFill>()
     assertEquals(3, fills.size)
     assertEquals(HatchFillStyle.SOLID, fills[0].fillStyle)
     assertTrue(fills[0].isSolidFill)
-    assertEquals(HatchFillStyle.PARALLEL, fills[1].fillStyle)
-    assertEquals(HatchFillStyle.CROSS, fills[2].fillStyle)
+    assertEquals(HatchFillStyle.BOUNDARY_ONLY, fills[1].fillStyle)
+    assertEquals("ANSI31", fills[1].patternName)
+    assertTrue(fills[1].hasPatternData)
+    assertEquals(HatchFillStyle.BOUNDARY_ONLY, fills[2].fillStyle)
+    assertEquals("", fills[2].patternName)
+    assertTrue(!fills[2].hasPatternData)
     assertEquals(1, doc.hatchSpatialIndex?.query(RectD(10.0, 5.0, 190.0, 25.0))?.size)
   }
 }

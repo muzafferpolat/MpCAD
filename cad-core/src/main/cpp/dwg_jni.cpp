@@ -407,6 +407,9 @@ struct DiagnosticCounters {
   int32_t hatchSolidSeen = 0;
   int32_t hatchPatternSeen = 0;
   int32_t hatchGradientSeen = 0;
+  int32_t hatchWithDefLines = 0;
+  int32_t hatchNoDefLines = 0;
+  int32_t hatchHoleLoops = 0;
   int32_t hatchEmptyPaths = 0;
   int32_t hatchPolyPaths = 0;
   int32_t hatchEdgePaths = 0;
@@ -928,23 +931,31 @@ struct ParseContext {
           ++diag.hatchSkipped;
           break;
         }
+        // Preserve exact DWG fields — never invent fake pattern names ("ANSI31") or angles (45 deg)
         const std::string rawPat = (hatch->name && hatch->name[0] != '\0')
                                        ? DecodeUtf8OrCp1254(hatch->name)
-                                       : (hatch->is_solid_fill ? "SOLID" : "ANSI31");
+                                       : "";
         const std::string patUpper = ToUpperAscii(rawPat);
         const bool isGradient = (hatch->is_gradient_fill != 0);
         const bool isSolidFill = (hatch->is_solid_fill != 0) || isGradient || (patUpper == "SOLID");
         const bool isDouble = (hatch->double_flag != 0);
-        const double patAngleDeg = std::isfinite(hatch->angle) ? (hatch->angle * kRadToDeg) : 45.0;
-        const double patScale = (std::isfinite(hatch->scale_spacing) && hatch->scale_spacing > 0.01)
+        const double patAngleDeg = std::isfinite(hatch->angle) ? (hatch->angle * kRadToDeg) : 0.0;
+        const double patScale = (std::isfinite(hatch->scale_spacing) && hatch->scale_spacing > 0.0)
                                     ? hatch->scale_spacing
-                                    : 1.0;
+                                    : 0.0;
+        const bool hasDefLines = (hatch->deflines != nullptr && hatch->num_deflines > 0);
 
         if (isGradient) ++diag.hatchGradientSeen;
-        if (isSolidFill) ++diag.hatchSolidSeen;
-        else ++diag.hatchPatternSeen;
+        if (isSolidFill) {
+          ++diag.hatchSolidSeen;
+        } else {
+          ++diag.hatchPatternSeen;
+          if (hasDefLines) ++diag.hatchWithDefLines;
+          else ++diag.hatchNoDefLines;
+        }
         if (diag.hatchPatternCounts.size() < 64) {
-          ++diag.hatchPatternCounts[patUpper.empty() ? "(EMPTY)" : patUpper];
+          const std::string patKey = isSolidFill ? "SOLID" : (patUpper.empty() ? "(EMPTY)" : patUpper);
+          ++diag.hatchPatternCounts[patKey];
         }
 
         if (!hatch->paths || hatch->num_paths == 0 || hatch->num_paths > 65536) {
@@ -999,17 +1010,28 @@ struct ParseContext {
           }
         };
 
-        bool quotaFull = false;
-        for (BITCODE_BL p = 0; p < hatch->num_paths && !quotaFull; ++p) {
+        struct CollectedLoop {
+          std::vector<Vec3> pts;
+          double minX = 0.0, minY = 0.0, maxX = 0.0, maxY = 0.0;
+          BITCODE_BL flag = 0;
+          bool closed = true;
+        };
+
+        std::vector<CollectedLoop> loops;
+        loops.reserve(std::min<size_t>(hatch->num_paths, 16));
+
+        for (BITCODE_BL p = 0; p < hatch->num_paths; ++p) {
           const Dwg_HATCH_Path& path = hatch->paths[p];
           if (path.num_segs_or_paths > kMaxSingleHatchPathSegs) {
             ++diag.hatchSkipped;
             continue;
           }
           std::vector<Vec3> loopPts;
+          bool isClosed = true;
           const bool isPolylinePath = (path.flag & 2) != 0;
           if (isPolylinePath && path.polyline_paths && path.num_segs_or_paths >= 2) {
             ++diag.hatchPolyPaths;
+            isClosed = (path.closed != 0) || (path.num_segs_or_paths >= 3);
             const BITCODE_BL count = path.num_segs_or_paths;
             loopPts.reserve(std::min<size_t>(count * 2, 512));
             for (BITCODE_BL s = 0; s < count; ++s) {
@@ -1019,27 +1041,6 @@ struct ParseContext {
                 appendBulgeArc(loopPts, a.point.x, a.point.y, b.point.x, b.point.y, a.bulge);
               } else {
                 appendUniquePt(loopPts, a.point.x, a.point.y);
-              }
-            }
-            // Strip duplicate closing vertex if identical to start
-            if (loopPts.size() > 3 &&
-                std::abs(loopPts.front().x - loopPts.back().x) < 1e-5 &&
-                std::abs(loopPts.front().y - loopPts.back().y) < 1e-5) {
-              loopPts.pop_back();
-            }
-            if (loopPts.size() >= 3 && methods->onHatchBoundary) {
-              if (!EmitHatchBoundaryLoop(layerName, aciColor, loopPts, isSolidFill,
-                                         rawPat, patAngleDeg, patScale, isDouble)) {
-                if (diag.hatchLoopsEmitted >= kMaxHatchFillLoops) quotaFull = true;
-              }
-            } else if (methods->onHatchSegment) {
-              const BITCODE_BL segCount = (path.closed != 0 && count > 2) ? count : (count - 1);
-              for (BITCODE_BL s = 0; s < segCount && !quotaFull; ++s) {
-                const auto& a = path.polyline_paths[s];
-                const auto& b = path.polyline_paths[(s + 1) % count];
-                if (!EmitHatchSegTransformed(layerName, aciColor, hatchXform, a.point.x, a.point.y, b.point.x, b.point.y)) {
-                  quotaFull = true;
-                }
               }
             }
           } else if (path.segs && path.num_segs_or_paths > 0) {
@@ -1103,26 +1104,62 @@ struct ParseContext {
                 ++diag.hatchCurveUnknown;
               }
             }
-            if (loopPts.size() > 3 &&
-                std::abs(loopPts.front().x - loopPts.back().x) < 1e-5 &&
-                std::abs(loopPts.front().y - loopPts.back().y) < 1e-5) {
-              loopPts.pop_back();
+          }
+          if (loopPts.size() > 3 &&
+              std::abs(loopPts.front().x - loopPts.back().x) < 1e-5 &&
+              std::abs(loopPts.front().y - loopPts.back().y) < 1e-5) {
+            loopPts.pop_back();
+          }
+          if (loopPts.size() >= 2) {
+            CollectedLoop cl;
+            cl.minX = cl.maxX = loopPts[0].x;
+            cl.minY = cl.maxY = loopPts[0].y;
+            for (const Vec3& pt : loopPts) {
+              if (pt.x < cl.minX) cl.minX = pt.x;
+              if (pt.x > cl.maxX) cl.maxX = pt.x;
+              if (pt.y < cl.minY) cl.minY = pt.y;
+              if (pt.y > cl.maxY) cl.maxY = pt.y;
             }
-            if (loopPts.size() >= 3 && methods->onHatchBoundary) {
-              if (!EmitHatchBoundaryLoop(layerName, aciColor, loopPts, isSolidFill,
-                                         rawPat, patAngleDeg, patScale, isDouble)) {
-                if (diag.hatchLoopsEmitted >= kMaxHatchFillLoops) quotaFull = true;
+            cl.pts = std::move(loopPts);
+            cl.flag = path.flag;
+            cl.closed = isClosed;
+            loops.push_back(std::move(cl));
+          }
+        }
+
+        // Emit outer loops as HatchFill; emit inner island/hole loops as boundary segments only
+        // so openings/cores inside a multi-path HATCH never get filled over solid.
+        bool quotaFull = false;
+        const Mat4 identityMat = Mat4::Identity();
+        for (size_t i = 0; i < loops.size() && !quotaFull; ++i) {
+          const CollectedLoop& cur = loops[i];
+          bool isInnerHole = false;
+          if (loops.size() > 1 && (cur.flag & 1) == 0) {
+            for (size_t j = 0; j < loops.size(); ++j) {
+              if (i == j) continue;
+              const CollectedLoop& outer = loops[j];
+              if (cur.minX > outer.minX + 1e-4 && cur.maxX < outer.maxX - 1e-4 &&
+                  cur.minY > outer.minY + 1e-4 && cur.maxY < outer.maxY - 1e-4) {
+                isInnerHole = true;
+                break;
               }
-            } else if (methods->onHatchSegment) {
-              for (BITCODE_BL s = 0; s < path.num_segs_or_paths && !quotaFull; ++s) {
-                const Dwg_HATCH_PathSeg& seg = path.segs[s];
-                if (seg.curve_type == 1) {
-                  if (!EmitHatchSegTransformed(layerName, aciColor, hatchXform,
-                                               seg.first_endpoint.x, seg.first_endpoint.y,
-                                               seg.second_endpoint.x, seg.second_endpoint.y)) {
-                    quotaFull = true;
-                  }
-                }
+            }
+          }
+          if (isInnerHole) ++diag.hatchHoleLoops;
+
+          if (!isInnerHole && cur.closed && cur.pts.size() >= 3 && methods->onHatchBoundary) {
+            if (!EmitHatchBoundaryLoop(layerName, aciColor, cur.pts, isSolidFill,
+                                       rawPat, patAngleDeg, patScale, isDouble)) {
+              if (diag.hatchLoopsEmitted >= kMaxHatchFillLoops) quotaFull = true;
+            }
+          } else if (methods->onHatchSegment) {
+            const size_t n = cur.pts.size();
+            const size_t segCount = (cur.closed && n > 2) ? n : (n - 1);
+            for (size_t s = 0; s < segCount && !quotaFull; ++s) {
+              const Vec3& a = cur.pts[s];
+              const Vec3& b = cur.pts[(s + 1) % n];
+              if (!EmitHatchSegTransformed(layerName, aciColor, identityMat, a.x, a.y, b.x, b.y)) {
+                quotaFull = true;
               }
             }
           }
@@ -1656,8 +1693,9 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
   LOGW("DWG %s parsed: objects=%u layers=%zu streamed=%d ext=[%.2f,%.2f..%.2f,%.2f] validExt=%d units=%d diag={%s}",
        magic, dwg.num_objects, emittedLayers.size(), ctx.diag.streamedEntities,
        extMinX, extMinY, extMaxX, extMaxY, hasValidExtents ? 1 : 0, insUnits, diagSummary.c_str());
-  LOGW("DWG %s subtypes: othTop={%s} hatchPat={%s} hatchPaths(poly=%d,edge=%d,empty=%d) curves(line=%d,arc=%d,ell=%d,spl=%d,unk=%d) blocks(hdr=%d,nonEmpty=%d,empty=%d,names=[%s])",
+  LOGW("DWG %s subtypes: othTop={%s} hatchPat={%s} hatchMeta(def=%d,noDef=%d,holes=%d) hatchPaths(poly=%d,edge=%d,empty=%d) curves(line=%d,arc=%d,ell=%d,spl=%d,unk=%d) blocks(hdr=%d,nonEmpty=%d,empty=%d,names=[%s])",
        magic, topOthLog.c_str(), topPatLog.c_str(),
+       ctx.diag.hatchWithDefLines, ctx.diag.hatchNoDefLines, ctx.diag.hatchHoleLoops,
        ctx.diag.hatchPolyPaths, ctx.diag.hatchEdgePaths, ctx.diag.hatchEmptyPaths,
        ctx.diag.hatchCurveLine, ctx.diag.hatchCurveArc, ctx.diag.hatchCurveEllipse,
        ctx.diag.hatchCurveSpline, ctx.diag.hatchCurveUnknown,

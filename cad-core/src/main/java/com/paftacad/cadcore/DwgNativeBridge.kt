@@ -346,6 +346,29 @@ class CadDocumentSinkBuilder(
     }
   }
 
+  private val solidSignatureSet = HashSet<Long>(512)
+
+  private fun computeLoopSignature(layer: String, pts: List<PointD>): Long {
+    var minX = Double.POSITIVE_INFINITY
+    var minY = Double.POSITIVE_INFINITY
+    var maxX = Double.NEGATIVE_INFINITY
+    var maxY = Double.NEGATIVE_INFINITY
+    for (p in pts) {
+      if (p.x < minX) minX = p.x
+      if (p.y < minY) minY = p.y
+      if (p.x > maxX) maxX = p.x
+      if (p.y > maxY) maxY = p.y
+    }
+    var h = 1125899906842597L
+    h = 31L * h + layer.hashCode().toLong()
+    h = 31L * h + pts.size.toLong()
+    h = 31L * h + Math.round(minX * 10.0)
+    h = 31L * h + Math.round(minY * 10.0)
+    h = 31L * h + Math.round(maxX * 10.0)
+    h = 31L * h + Math.round(maxY * 10.0)
+    return h
+  }
+
   override fun onHatchBoundary(
     layer: String,
     aciColor: Int,
@@ -388,12 +411,28 @@ class CadDocumentSinkBuilder(
       return
     }
     val cleanLayer = CadTextNormalizer.normalizeLayerName(layer)
-    val cleanPattern = CadTextNormalizer.normalizeLayerName(
-      patternName.ifBlank { if (isSolidFill) "SOLID" else "ANSI31" },
-    )
+    val rawTrimmed = patternName.trim()
+    val cleanPattern = if (rawTrimmed.isNotEmpty()) {
+      CadTextNormalizer.normalizeLayerName(rawTrimmed)
+    } else if (isSolidFill) {
+      "SOLID"
+    } else {
+      ""
+    }
     val effectiveSolid = isSolidFill || cleanPattern.equals("SOLID", ignoreCase = true)
-    val safeAngle = if (patternAngleDeg.isFinite()) patternAngleDeg else 45.0
-    val safeScale = if (patternScale.isFinite() && patternScale > 0.01) patternScale.coerceIn(0.05, 500.0) else 1.0
+    val safeAngle = if (patternAngleDeg.isFinite()) patternAngleDeg else 0.0
+    val safeScale = if (patternScale.isFinite() && patternScale > 0.0) patternScale else 0.0
+    val hasPatternData = !effectiveSolid && cleanPattern.isNotEmpty() && safeScale > 0.0
+
+    // Prevent identical overlapping SOLID polygons from stacking double opacity
+    if (effectiveSolid) {
+      val sig = computeLoopSignature(cleanLayer, pts)
+      if (!solidSignatureSet.add(sig)) {
+        hatchSkipped++
+        return
+      }
+    }
+
     val fillEntity = CadEntity.HatchFill(
       id = nextId++,
       layer = cleanLayer,
@@ -401,10 +440,11 @@ class CadDocumentSinkBuilder(
       loop = pts,
       patternName = cleanPattern,
       isSolidFill = effectiveSolid,
-      fillStyle = resolveHatchFillStyle(cleanPattern, effectiveSolid, isDouble),
+      fillStyle = resolveHatchFillStyle(cleanPattern, effectiveSolid),
       patternAngleDeg = safeAngle,
       patternScale = safeScale,
       isDoubleHatch = isDouble,
+      hasPatternData = hasPatternData,
     )
     if (addHatchEntity(fillEntity)) {
       if (effectiveSolid) solids++ else hatches++
@@ -429,6 +469,11 @@ class CadDocumentSinkBuilder(
     }
     if (pts.size < 3) return
     val cleanLayer = CadTextNormalizer.normalizeLayerName(layer)
+    val sig = computeLoopSignature(cleanLayer, pts)
+    if (!solidSignatureSet.add(sig)) {
+      hatchSkipped++
+      return
+    }
     val fillEntity = CadEntity.HatchFill(
       id = nextId++,
       layer = cleanLayer,
@@ -438,8 +483,9 @@ class CadDocumentSinkBuilder(
       isSolidFill = true,
       fillStyle = HatchFillStyle.SOLID,
       patternAngleDeg = 0.0,
-      patternScale = 1.0,
+      patternScale = 0.0,
       isDoubleHatch = false,
+      hasPatternData = false,
     )
     if (addHatchEntity(fillEntity)) {
       solids++

@@ -1,25 +1,36 @@
 package com.paftacad.renderergl
 
 import android.graphics.Color
-import com.paftacad.cadcore.CadEntity
-import com.paftacad.cadcore.HatchFillStyle
 import com.paftacad.cadcore.PointD
+import com.paftacad.cadcore.RectD
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.floor
-import kotlin.math.log2
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.pow
-import kotlin.math.sin
 
 /**
- * Reusable geometry utilities for rendering closed HATCH/SOLID loops in OpenGL ES 2.0:
- * - Ear-clipping triangulation for convex & concave structural walls/columns/shear walls
- * - Clipped world-anchored parallel & cross-hatch scanline generation
- * - Dark/light background contrast boosting so ACI 7/8/250..255 fills stay crisp
+ * Geometry helpers for rendering closed HATCH/SOLID boundary loops in OpenGL ES 2.0:
+ * - Ear-clipping triangulation for real closed solid/soft-fill polygons
+ * - Dark/light background contrast adjustment
+ * - Quantized overlap signature to prevent SOLID/HATCH double-fill stacking
+ *
+ * Intentionally contains NO synthetic/fabricated pattern line generator: when a DWG HATCH
+ * lacks real pattern geometry, `:renderer-gl` renders its honest boundary loop and/or a soft
+ * low-opacity fill instead of inventing comb-like stripes.
  */
 internal object HatchFillGeometry {
+
+  /**
+   * Computes a lightweight overlap signature for a closed fill loop using its quantized bounds
+   * and vertex count so duplicate or overlapping SOLID/HATCH fills never double-darken.
+   */
+  fun computeOverlapKey(bounds: RectD, pointCount: Int, layerHash: Int): Long {
+    var h = 1125899906842597L
+    h = 31L * h + layerHash.toLong()
+    h = 31L * h + pointCount.toLong()
+    h = 31L * h + Math.round(bounds.minX * 10.0)
+    h = 31L * h + Math.round(bounds.minY * 10.0)
+    h = 31L * h + Math.round(bounds.maxX * 10.0)
+    h = 31L * h + Math.round(bounds.maxY * 10.0)
+    return h
+  }
 
   /**
    * Ensures hatch/solid fill colors remain clearly visible against dark (`rgb(11,17,24)`)
@@ -32,7 +43,6 @@ internal object HatchFillGeometry {
     val lum = 0.299 * r + 0.587 * g + 0.114 * b
 
     if (darkBackground && lum < 128.0) {
-      // Lift dark gray / navy / brown concrete & wall hatches toward legible slate/tint
       val boost = if (lum < 25.0) {
         r = 148; g = 163; b = 184
         0.0
@@ -67,7 +77,6 @@ internal object HatchFillGeometry {
   ): Int {
     if (loop.size < 3 || maxTriangles <= 0) return 0
 
-    // Clean consecutive duplicates and optional closing vertex
     val cleaned = ArrayList<PointD>(loop.size.coerceAtMost(96))
     val step = if (loop.size > 96) (loop.size + 95) / 96 else 1
     var i = 0
@@ -90,7 +99,6 @@ internal object HatchFillGeometry {
     val n = cleaned.size
     if (n < 3) return 0
 
-    // Fast path for triangles
     if (n == 3) {
       val a = cleaned[0]
       val b = cleaned[1]
@@ -104,7 +112,6 @@ internal object HatchFillGeometry {
       return 1
     }
 
-    // Ensure CCW winding for ear-clipping
     val signedArea = computeSignedArea(cleaned)
     if (abs(signedArea) < 1e-8) return 0
     val indices = IntArray(n) { idx -> if (signedArea > 0.0) idx else n - 1 - idx }
@@ -167,7 +174,6 @@ internal object HatchFillGeometry {
         emitted++
       }
     } else if (emitted == 0 && n >= 3) {
-      // Fallback fan for slightly self-intersecting imported loops so walls still appear filled
       val a = cleaned[0]
       for (k in 1 until n - 1) {
         if (emitted >= maxTriangles) break
@@ -182,108 +188,6 @@ internal object HatchFillGeometry {
       }
     }
 
-    return emitted
-  }
-
-  /**
-   * Generates world-anchored clipped parallel or cross-hatch scanlines inside a closed [fill] loop.
-   * Returns number of line segments emitted.
-   */
-  fun generatePatternLines(
-    fill: CadEntity.HatchFill,
-    ppu: Double,
-    cx: Double,
-    cy: Double,
-    maxSegments: Int,
-    emitSegment: (Float, Float, Float, Float) -> Unit,
-  ): Int {
-    if (fill.loop.size < 3 || maxSegments <= 0) return 0
-    val safePpu = ppu.coerceAtLeast(1e-6)
-    // Power-of-two world-anchored step keeps screen spacing ~7..14px without swimming during zoom
-    val targetWorld = 9.0 / safePpu
-    val pow2 = 2.0.pow(floor(log2(targetWorld)))
-    val stepWorld = max(pow2, 1e-5)
-
-    var emitted = 0
-    val baseAngle = if (fill.patternAngleDeg.isFinite()) fill.patternAngleDeg else 45.0
-    emitted += emitScanlinePass(fill.loop, baseAngle, stepWorld, cx, cy, maxSegments - emitted, emitSegment)
-
-    if ((fill.fillStyle == HatchFillStyle.CROSS || fill.isDoubleHatch) && emitted < maxSegments) {
-      emitted += emitScanlinePass(fill.loop, baseAngle + 90.0, stepWorld, cx, cy, maxSegments - emitted, emitSegment)
-    }
-    return emitted
-  }
-
-  private fun emitScanlinePass(
-    loop: List<PointD>,
-    angleDeg: Double,
-    stepWorld: Double,
-    cx: Double,
-    cy: Double,
-    maxSegments: Int,
-    emitSegment: (Float, Float, Float, Float) -> Unit,
-  ): Int {
-    if (maxSegments <= 0) return 0
-    val rad = Math.toRadians(angleDeg)
-    val cosA = cos(rad)
-    val sinA = sin(rad)
-    val n = loop.size
-
-    // Rotate polygon vertices into pattern-aligned space (y' = constant scanlines)
-    val rx = DoubleArray(n)
-    val ry = DoubleArray(n)
-    var minY = Double.POSITIVE_INFINITY
-    var maxY = Double.NEGATIVE_INFINITY
-    for (i in 0 until n) {
-      val p = loop[i]
-      val ux = p.x * cosA + p.y * sinA
-      val uy = -p.x * sinA + p.y * cosA
-      rx[i] = ux
-      ry[i] = uy
-      if (uy < minY) minY = uy
-      if (uy > maxY) maxY = uy
-    }
-    val spanY = maxY - minY
-    if (spanY < stepWorld * 0.45) return 0
-
-    // Cap scanline count per individual polygon so huge slabs stay responsive
-    val effectiveStep = max(stepWorld, spanY / 56.0)
-    var y = floor(minY / effectiveStep) * effectiveStep + effectiveStep
-    val intersections = ArrayList<Double>(16)
-    var emitted = 0
-
-    while (y < maxY && emitted < maxSegments) {
-      intersections.clear()
-      var j = n - 1
-      for (i in 0 until n) {
-        val yi = ry[i]
-        val yj = ry[j]
-        val crosses = (yi <= y && yj > y) || (yj <= y && yi > y)
-        if (crosses) {
-          val t = (y - yi) / (yj - yi)
-          intersections.add(rx[i] + t * (rx[j] - rx[i]))
-        }
-        j = i
-      }
-      if (intersections.size >= 2) {
-        intersections.sort()
-        var k = 0
-        while (k + 1 < intersections.size && emitted < maxSegments) {
-          val ux0 = intersections[k]
-          val ux1 = intersections[k + 1]
-          if (ux1 - ux0 > effectiveStep * 0.12) {
-            val wx0 = ux0 * cosA - y * sinA - cx
-            val wy0 = ux0 * sinA + y * cosA - cy
-            val wx1 = ux1 * cosA - y * sinA - cx
-            val wy1 = ux1 * sinA + y * cosA - cy
-            emitSegment(wx0.toFloat(), wy0.toFloat(), wx1.toFloat(), wy1.toFloat())
-            emitted++
-          }
-          k += 2
-        }
-      }
-      y += effectiveStep
-    }
     return emitted
   }
 

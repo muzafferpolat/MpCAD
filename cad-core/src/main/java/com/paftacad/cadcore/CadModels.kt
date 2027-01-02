@@ -127,33 +127,23 @@ enum class CadUnit(val code: Int, val symbol: String, val metersPerUnit: Double)
 
 enum class HatchFillStyle {
   SOLID,
-  PARALLEL,
-  CROSS,
+  BOUNDARY_ONLY,
 }
 
+/**
+ * Resolves rendering strategy strictly from actual DWG flags without fabricating synthetic
+ * parallel/cross line patterns when real pattern geometry (`deflines`) is absent.
+ */
 fun resolveHatchFillStyle(
   patternName: String,
   isSolidFill: Boolean,
-  isDouble: Boolean,
 ): HatchFillStyle {
   val upper = patternName.trim().uppercase()
-  if (isSolidFill || upper == "SOLID") return HatchFillStyle.SOLID
-  if (isDouble) return HatchFillStyle.CROSS
-  val isCrossPattern =
-    upper.contains("CROSS") ||
-      upper.contains("NET") ||
-      upper.contains("ANSI37") ||
-      upper.contains("ANSI38") ||
-      upper.contains("GRID") ||
-      upper.contains("BRICK") ||
-      upper.contains("SQUARE") ||
-      upper.contains("CONC") ||
-      upper.contains("EARTH") ||
-      upper.contains("HONEY") ||
-      upper.contains("GRAVEL") ||
-      upper.contains("DOLMIT") ||
-      upper.contains("HEX")
-  return if (isCrossPattern) HatchFillStyle.CROSS else HatchFillStyle.PARALLEL
+  return if (isSolidFill || upper == "SOLID") {
+    HatchFillStyle.SOLID
+  } else {
+    HatchFillStyle.BOUNDARY_ONLY
+  }
 }
 
 sealed class CadEntity {
@@ -278,19 +268,20 @@ sealed class CadEntity {
 
   /**
    * Closed boundary loop for AutoCAD HATCH (solid or pattern) and SOLID/TRACE/3DFACE fills.
-   * Rendered as filled triangles and/or clipped parallel/cross pattern lines in `:renderer-gl`.
+   * Preserves exact DWG metadata without inventing synthetic line patterns.
    */
   data class HatchFill(
     override val id: Int,
     override val layer: String,
     override val colorIndex: Int,
     val loop: List<PointD>,
-    val patternName: String = "SOLID",
+    val patternName: String = "",
     val isSolidFill: Boolean = true,
-    val fillStyle: HatchFillStyle = resolveHatchFillStyle(patternName, isSolidFill, false),
-    val patternAngleDeg: Double = 45.0,
-    val patternScale: Double = 1.0,
+    val fillStyle: HatchFillStyle = resolveHatchFillStyle(patternName, isSolidFill),
+    val patternAngleDeg: Double = 0.0,
+    val patternScale: Double = 0.0,
     val isDoubleHatch: Boolean = false,
+    val hasPatternData: Boolean = false,
   ) : CadEntity() {
     override val isFineDetail: Boolean = true
     override val bounds: RectD = RectD.fromPoints(loop)

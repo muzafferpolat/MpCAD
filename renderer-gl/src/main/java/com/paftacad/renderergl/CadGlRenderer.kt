@@ -48,6 +48,8 @@ class CadGlRenderer(
   private val colorBuckets = HashMap<Int, FloatArrayBuilder>(16)
   private val fillBuckets = HashMap<Int, FloatArrayBuilder>(16)
   private val hatchLineBuckets = HashMap<Int, FloatArrayBuilder>(16)
+  private val drawnSolidFillKeys = HashSet<Long>(512)
+  private val deferredBoundaryHatches = ArrayList<CadEntity.HatchFill>(256)
 
   private companion object {
     const val MAX_HATCH_SEGMENTS_PER_FRAME = 14_000
@@ -381,12 +383,16 @@ class CadGlRenderer(
       }
 
       // 2b. Separate quota-bounded HATCH/SOLID layer:
-      // - Solid & translucent pattern fills draw across ALL LOD levels so columns/walls stay filled
-      // - Clipped parallel/cross pattern scanlines draw at MEDIUM and DETAIL
-      // - Raw HatchLine/boundary segments draw at DETAIL
+      // - NO synthetic/fabricated pattern stripes!
+      // - Pass 1: Real SOLID fills (deduplicated via overlap key) rendered as clean translucent fills
+      // - Pass 2: Non-solid / missing-pattern HATCH records rendered as crisp closed boundaries
+      //           plus a very low-opacity tint ONLY when not overlapping an existing SOLID fill
+      // - Raw HatchLine / fine Polyline segments drawn at DETAIL
       val hatchIndex = doc.hatchSpatialIndex
       if (hatchIndex != null) {
         hatchIndex.query(worldBounds, reusableHatchQuery)
+        drawnSolidFillKeys.clear()
+        deferredBoundaryHatches.clear()
         val wbMinX = worldBounds.minX
         val wbMaxX = worldBounds.maxX
         val wbMinY = worldBounds.minY
@@ -395,16 +401,12 @@ class CadGlRenderer(
         var fillTrianglesDrawn = 0
         val minFillSpanPx = if (lod == LodLevel.OVERVIEW) 2.5 else 1.5
         val solidAlpha = when (lod) {
-          LodLevel.OVERVIEW -> 105
-          LodLevel.MEDIUM -> 115
-          LodLevel.DETAIL -> 125
+          LodLevel.OVERVIEW -> 84
+          LodLevel.MEDIUM -> 92
+          LodLevel.DETAIL -> 102
         }
-        val patternTintAlpha = if (darkBackground) {
-          if (lod == LodLevel.OVERVIEW) 48 else 40
-        } else {
-          if (lod == LodLevel.OVERVIEW) 34 else 28
-        }
-        val patternLineAlpha = if (lod == LodLevel.DETAIL) 185 else 165
+        val softFillAlpha = if (darkBackground) 24 else 18
+        val boundaryAlpha = if (darkBackground) 145 else 165
 
         for (i in reusableHatchQuery.indices) {
           val entity = reusableHatchQuery[i]
@@ -416,64 +418,55 @@ class CadGlRenderer(
 
           when (entity) {
             is CadEntity.HatchFill -> {
-              if (fillTrianglesDrawn < MAX_FILL_TRIANGLES_PER_FRAME) {
-                val fillAlpha = if (entity.isSolidFill) solidAlpha else patternTintAlpha
-                val fillArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, fillAlpha)
-                val fBuilder = obtainBucket(fillBuckets, fillArgb)
-                fillTrianglesDrawn += HatchFillGeometry.triangulatePolygon(
-                  entity.loop,
-                  cx,
-                  cy,
-                  (MAX_FILL_TRIANGLES_PER_FRAME - fillTrianglesDrawn).coerceAtMost(512),
-                ) { x1, y1, x2, y2, x3, y3 ->
-                  fBuilder.addTriangle(x1, y1, x2, y2, x3, y3)
-                }
-              }
+              if (entity.isSolidFill) {
+                val overlapKey = HatchFillGeometry.computeOverlapKey(
+                  entity.bounds,
+                  entity.loop.size,
+                  entity.layer.hashCode(),
+                )
+                if (!drawnSolidFillKeys.add(overlapKey)) continue
 
-              // Draw crisp pattern scanlines (parallel/cross) at MEDIUM & DETAIL
-              if (!entity.isSolidFill && lod != LodLevel.OVERVIEW &&
-                hatchSegmentsDrawn < MAX_HATCH_SEGMENTS_PER_FRAME && spanPx >= 6.0
-              ) {
-                val patArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, patternLineAlpha)
-                val hBuilder = obtainBucket(hatchLineBuckets, patArgb)
-                hatchSegmentsDrawn += HatchFillGeometry.generatePatternLines(
-                  entity,
-                  ppu,
-                  cx,
-                  cy,
-                  (MAX_HATCH_SEGMENTS_PER_FRAME - hatchSegmentsDrawn).coerceAtMost(512),
-                ) { x1, y1, x2, y2 ->
-                  hBuilder.addSegment(x1, y1, x2, y2)
-                }
-              }
-
-              // Draw boundary outline at DETAIL for razor-sharp edges
-              if (lod == LodLevel.DETAIL && hatchSegmentsDrawn < MAX_HATCH_SEGMENTS_PER_FRAME) {
-                val outlineArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, 155)
-                val hBuilder = obtainBucket(hatchLineBuckets, outlineArgb)
-                val pts = entity.loop
-                val count = pts.size
-                for (pIdx in 0 until count) {
-                  if (hatchSegmentsDrawn >= MAX_HATCH_SEGMENTS_PER_FRAME) break
-                  val a = pts[pIdx]
-                  val b = pts[(pIdx + 1) % count]
-                  if ((a.x < wbMinX && b.x < wbMinX) ||
-                    (a.x > wbMaxX && b.x > wbMaxX) ||
-                    (a.y < wbMinY && b.y < wbMinY) ||
-                    (a.y > wbMaxY && b.y > wbMaxY)
-                  ) {
-                    continue
+                if (fillTrianglesDrawn < MAX_FILL_TRIANGLES_PER_FRAME) {
+                  val fillArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, solidAlpha)
+                  val fBuilder = obtainBucket(fillBuckets, fillArgb)
+                  fillTrianglesDrawn += HatchFillGeometry.triangulatePolygon(
+                    entity.loop,
+                    cx,
+                    cy,
+                    (MAX_FILL_TRIANGLES_PER_FRAME - fillTrianglesDrawn).coerceAtMost(512),
+                  ) { x1, y1, x2, y2, x3, y3 ->
+                    fBuilder.addTriangle(x1, y1, x2, y2, x3, y3)
                   }
-                  hBuilder.addSegment(
-                    (a.x - cx).toFloat(),
-                    (a.y - cy).toFloat(),
-                    (b.x - cx).toFloat(),
-                    (b.y - cy).toFloat(),
-                  )
-                  hatchSegmentsDrawn++
                 }
+                if (lod == LodLevel.DETAIL && hatchSegmentsDrawn < MAX_HATCH_SEGMENTS_PER_FRAME) {
+                  val outlineArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, 125)
+                  val hBuilder = obtainBucket(hatchLineBuckets, outlineArgb)
+                  val pts = entity.loop
+                  val count = pts.size
+                  for (pIdx in 0 until count) {
+                    if (hatchSegmentsDrawn >= MAX_HATCH_SEGMENTS_PER_FRAME) break
+                    val a = pts[pIdx]
+                    val b = pts[(pIdx + 1) % count]
+                    if ((a.x < wbMinX && b.x < wbMinX) ||
+                      (a.x > wbMaxX && b.x > wbMaxX) ||
+                      (a.y < wbMinY && b.y < wbMinY) ||
+                      (a.y > wbMaxY && b.y > wbMaxY)
+                    ) {
+                      continue
+                    }
+                    hBuilder.addSegment(
+                      (a.x - cx).toFloat(),
+                      (a.y - cy).toFloat(),
+                      (b.x - cx).toFloat(),
+                      (b.y - cy).toFloat(),
+                    )
+                    hatchSegmentsDrawn++
+                  }
+                }
+                visibleCount++
+              } else {
+                deferredBoundaryHatches.add(entity)
               }
-              visibleCount++
             }
             is CadEntity.HatchLine -> {
               if (lod != LodLevel.DETAIL || hatchSegmentsDrawn >= MAX_HATCH_SEGMENTS_PER_FRAME) continue
@@ -527,6 +520,62 @@ class CadGlRenderer(
             }
             else -> Unit
           }
+        }
+
+        // Pass 2: Draw non-solid / unsupported HATCH boundaries without synthetic stripes.
+        // Skip soft tint fill if an identical SOLID fill already covers the exact same bounds.
+        for (i in deferredBoundaryHatches.indices) {
+          val entity = deferredBoundaryHatches[i]
+          val spanPx = entity.bounds.maxSpan() * ppu
+          if (lod == LodLevel.OVERVIEW && spanPx < 6.0) continue
+
+          val baseArgb = AciColors.toArgb(doc.resolveAciColor(entity), darkBackground)
+          val overlapKey = HatchFillGeometry.computeOverlapKey(
+            entity.bounds,
+            entity.loop.size,
+            entity.layer.hashCode(),
+          )
+          val overlapsSolid = overlapKey in drawnSolidFillKeys
+
+          if (!overlapsSolid && fillTrianglesDrawn < MAX_FILL_TRIANGLES_PER_FRAME) {
+            val fillArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, softFillAlpha)
+            val fBuilder = obtainBucket(fillBuckets, fillArgb)
+            fillTrianglesDrawn += HatchFillGeometry.triangulatePolygon(
+              entity.loop,
+              cx,
+              cy,
+              (MAX_FILL_TRIANGLES_PER_FRAME - fillTrianglesDrawn).coerceAtMost(512),
+            ) { x1, y1, x2, y2, x3, y3 ->
+              fBuilder.addTriangle(x1, y1, x2, y2, x3, y3)
+            }
+          }
+
+          if (!overlapsSolid && hatchSegmentsDrawn < MAX_HATCH_SEGMENTS_PER_FRAME) {
+            val outlineArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, boundaryAlpha)
+            val hBuilder = obtainBucket(hatchLineBuckets, outlineArgb)
+            val pts = entity.loop
+            val count = pts.size
+            for (pIdx in 0 until count) {
+              if (hatchSegmentsDrawn >= MAX_HATCH_SEGMENTS_PER_FRAME) break
+              val a = pts[pIdx]
+              val b = pts[(pIdx + 1) % count]
+              if ((a.x < wbMinX && b.x < wbMinX) ||
+                (a.x > wbMaxX && b.x > wbMaxX) ||
+                (a.y < wbMinY && b.y < wbMinY) ||
+                (a.y > wbMaxY && b.y > wbMaxY)
+              ) {
+                continue
+              }
+              hBuilder.addSegment(
+                (a.x - cx).toFloat(),
+                (a.y - cy).toFloat(),
+                (b.x - cx).toFloat(),
+                (b.y - cy).toFloat(),
+              )
+              hatchSegmentsDrawn++
+            }
+          }
+          visibleCount++
         }
       }
 
