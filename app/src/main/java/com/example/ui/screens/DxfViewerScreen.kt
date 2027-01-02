@@ -191,10 +191,18 @@ fun DxfViewerScreen(
               TelemetryStat("KARE", "${"%.1f".format(telemetry.frameTimeMs)}ms", colors.secondary)
               TelemetryStat("ZOOM", "%${telemetry.zoomPercent}", colors.onSurface)
             }
-            if (document.isPartialLoad || document.skippedCount > 0 || document.metadata.loadedFromCache) {
+            if (document.isPartialLoad ||
+              document.skippedCount > 0 ||
+              document.totalFillCount > 0 ||
+              document.metadata.hatchSkippedCount > 0 ||
+              document.metadata.loadedFromCache
+            ) {
               val statusParts = buildList {
                 if (document.metadata.loadedFromCache) add("Önbellekten açıldı")
                 if (document.metadata.isExperimentalPartialLoad) add("Deneysel/kısmi yükleme")
+                if (document.metadata.hatchCount > 0) add("${document.metadata.hatchCount} hatch")
+                if (document.metadata.solidCount > 0) add("${document.metadata.solidCount} solid")
+                if (document.metadata.hatchSkippedCount > 0) add("${document.metadata.hatchSkippedCount} tarama kota dışı")
                 if (document.metadata.proxyEntityCount > 0) add("${document.metadata.proxyEntityCount} proxy")
                 if (document.metadata.unsupportedEntityCount > 0) add("${document.metadata.unsupportedEntityCount} desteklenmeyen atlandı")
               }
@@ -202,7 +210,7 @@ fun DxfViewerScreen(
                 text = statusParts.joinToString("  •  "),
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.secondary,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
               )
             }

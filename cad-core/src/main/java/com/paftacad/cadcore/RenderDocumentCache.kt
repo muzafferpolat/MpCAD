@@ -12,6 +12,9 @@ data class RenderCacheEntryInfo(
   val layerCount: Int,
   val unsupportedCount: Int,
   val proxyCount: Int,
+  val hatchCount: Int = 0,
+  val solidCount: Int = 0,
+  val hatchSkippedCount: Int = 0,
   val isExperimentalPartial: Boolean,
   val widthMeters: Double,
   val heightMeters: Double,
@@ -59,6 +62,9 @@ class RenderDocumentCache(
       layerCount = document.layers.size,
       unsupportedCount = document.metadata.unsupportedEntityCount,
       proxyCount = document.metadata.proxyEntityCount,
+      hatchCount = document.metadata.hatchCount,
+      solidCount = document.metadata.solidCount,
+      hatchSkippedCount = document.metadata.hatchSkippedCount,
       isExperimentalPartial = document.metadata.isExperimentalPartialLoad,
       widthMeters = document.metadata.widthMeters,
       heightMeters = document.metadata.heightMeters,
@@ -114,6 +120,7 @@ class RenderDocumentCache(
       file.parentFile?.mkdirs()
       file.writeText(
         buildString {
+          appendLine("v=2")
           appendLine("key=${info.key}")
           appendLine("name=${info.fileName}")
           appendLine("format=${info.format.name}")
@@ -122,6 +129,9 @@ class RenderDocumentCache(
           appendLine("layers=${info.layerCount}")
           appendLine("unsupported=${info.unsupportedCount}")
           appendLine("proxy=${info.proxyCount}")
+          appendLine("hatches=${info.hatchCount}")
+          appendLine("solids=${info.solidCount}")
+          appendLine("hatchSkipped=${info.hatchSkippedCount}")
           appendLine("experimental=${info.isExperimentalPartial}")
           appendLine("w=${info.widthMeters}")
           appendLine("h=${info.heightMeters}")
@@ -140,7 +150,7 @@ class RenderDocumentCache(
         val idx = line.indexOf('=')
         if (idx <= 0) null else line.substring(0, idx) to line.substring(idx + 1)
       }.toMap()
-      if (map["key"] != key) return null
+      if (map["v"] != "2" || map["key"] != key) return null
       RenderCacheEntryInfo(
         key = key,
         fileName = map["name"].orEmpty(),
@@ -150,6 +160,9 @@ class RenderDocumentCache(
         layerCount = map["layers"]?.toIntOrNull() ?: 0,
         unsupportedCount = map["unsupported"]?.toIntOrNull() ?: 0,
         proxyCount = map["proxy"]?.toIntOrNull() ?: 0,
+        hatchCount = map["hatches"]?.toIntOrNull() ?: 0,
+        solidCount = map["solids"]?.toIntOrNull() ?: 0,
+        hatchSkippedCount = map["hatchSkipped"]?.toIntOrNull() ?: 0,
         isExperimentalPartial = map["experimental"]?.toBooleanStrictOrNull() ?: false,
         widthMeters = map["w"]?.toDoubleOrNull() ?: 0.0,
         heightMeters = map["h"]?.toDoubleOrNull() ?: 0.0,

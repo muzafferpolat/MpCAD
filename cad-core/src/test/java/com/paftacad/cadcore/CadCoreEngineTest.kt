@@ -168,4 +168,101 @@ class CadCoreEngineTest {
     assertEquals(doc.name, hit?.name)
     assertEquals(17, cache.getMetadata(doc.sourceUri, doc.metadata.fileSizeBytes)?.let { it.unsupportedCount + it.proxyCount })
   }
+
+  @Test
+  fun textNormalizer_decodesTurkishCp1254UnicodeMTextAndSymbols() {
+    // Raw CP1254 bytes for "İZDÜŞÜMÜ" and "Sıva+Boya"
+    val cp1254Izdusumu = byteArrayOf(0xDD.toByte(), 'Z'.code.toByte(), 'D'.code.toByte(), 0xDC.toByte(), 0xDE.toByte(), 0xDC.toByte(), 'M'.code.toByte(), 0xDC.toByte())
+    assertEquals("İZDÜŞÜMÜ", CadTextNormalizer.decodeUtf8OrCp1254(cp1254Izdusumu))
+
+    val cp1254Siva = byteArrayOf('S'.code.toByte(), 0xFD.toByte(), 'v'.code.toByte(), 'a'.code.toByte(), '+'.code.toByte(), 'B'.code.toByte(), 'o'.code.toByte(), 'y'.code.toByte(), 'a'.code.toByte())
+    assertEquals("Sıva+Boya", CadTextNormalizer.decodeUtf8OrCp1254(cp1254Siva))
+
+    // Valid UTF-8 stays intact
+    assertEquals("İZDÜŞÜMÜ ĞğŞşÇçÖöÜü", CadTextNormalizer.decodeUtf8OrCp1254("İZDÜŞÜMÜ ĞğŞşÇçÖöÜü".toByteArray(Charsets.UTF_8)))
+
+    // \U+XXXX and \M+5XXXX
+    assertEquals("İZDÜŞÜMÜ", CadTextNormalizer.normalize("\\U+0130ZD\\U+00DC\\U+015E\\U+00DCM\\U+00DC"))
+    assertEquals("Sıva+Boya", CadTextNormalizer.normalize("S\\M+500FDva+Boya"))
+
+    // %%c, %%p, %%d + MTEXT formatting strip
+    val rawMText = "{\\fArial|b1|i0|c162|p34;\\C2;S\\M+500FDva+Boya\\P%%c12 %%p5 %%d90\\LAlt\\l}"
+    assertEquals("Sıva+Boya Ø12 ±5 °90Alt", CadTextNormalizer.normalize(rawMText, isMText = true))
+
+    // Malformed escapes degrade safely without throwing
+    assertEquals("\\U+ZZZZ \\M+5", CadTextNormalizer.normalize("\\U+ZZZZ \\M+5", isMText = true))
+  }
+
+  @Test
+  fun sinkBuilder_separatesHatchAndSolidQuotaAndPersistsCacheV2() {
+    val cacheDir = File.createTempFile("mpcad_cache_", "").apply {
+      delete()
+      mkdirs()
+    }
+    try {
+      val sink = CadDocumentSinkBuilder(
+        fileName = "1646-10.dwg",
+        sourceUri = "content://dwg/1646",
+        fileSizeBytes = 12_345L,
+        maxEntities = 10,
+        maxHatchEntities = 3,
+      )
+      sink.onLayer("0", 7, isVisible = true, isFrozen = false)
+      sink.onLayer("TARAMA", 8, isVisible = true, isFrozen = false)
+      sink.onLayer("YAZI", 2, isVisible = true, isFrozen = false)
+      sink.onLayer("S\\M+500FDva", 3, isVisible = true, isFrozen = false)
+
+      sink.onLine("YAZI", 2, 0.0, 0.0, 500.0, 0.0)
+      sink.onTextEx("YAZI", 2, 10.0, 20.0, 50.0, 0.0, "{\\fTahoma|c162;S\\M+500FDva+Boya %%c16}", isMText = true)
+
+      // Add 2 hatch lines + 1 solid + 2 overflow hatches (quota = 3)
+      sink.onHatchSegment("TARAMA", 8, 0.0, 0.0, 100.0, 100.0)
+      sink.onHatchSegment("TARAMA", 8, 200.0, 200.0, 300.0, 300.0)
+      sink.onSolid("TARAMA", 8, doubleArrayOf(0.0, 0.0, 50.0, 0.0, 50.0, 50.0, 0.0, 50.0))
+      sink.onHatchSegment("TARAMA", 8, 500.0, 500.0, 600.0, 600.0)
+      sink.onHatchSegment("TARAMA", 8, 700.0, 700.0, 800.0, 800.0)
+
+      sink.onExtendedSummary(
+        unsupportedSkipped = 4,
+        proxySkipped = 2,
+        hatchCount = 2,
+        solidCount = 1,
+        hatchSkipped = 2,
+        isExperimentalPartial = false,
+      )
+
+      val doc = sink.buildDocument(parseDurationMs = 25L, versionLabel = "AC1018")
+      assertEquals(4, doc.layers.size)
+      assertTrue(doc.layers.containsKey("Sıva"))
+      assertEquals(2, doc.entities.size)
+      assertEquals(3, doc.hatchEntities.size)
+      assertEquals(2, doc.metadata.hatchCount)
+      assertEquals(1, doc.metadata.solidCount)
+      assertEquals(2, doc.metadata.hatchSkippedCount)
+      assertEquals(4, doc.metadata.unsupportedEntityCount)
+      assertEquals(2, doc.metadata.proxyEntityCount)
+      assertEquals(6, doc.skippedCount)
+
+      val textEntity = doc.entities.filterIsInstance<CadEntity.Text>().single()
+      assertEquals("Sıva+Boya Ø16", textEntity.text)
+
+      // Hatch spatial index culls entities outside viewport bounds
+      val culled = doc.hatchSpatialIndex?.query(RectD(190.0, 190.0, 310.0, 310.0)).orEmpty()
+      assertEquals(1, culled.size)
+
+      // Disk cache v2 persists separated hatch/solid/unsupported/proxy counts
+      val writerCache = RenderDocumentCache(maxMemoryEntries = 1, metadataCacheDir = cacheDir)
+      writerCache.put(doc)
+      val readerCache = RenderDocumentCache(maxMemoryEntries = 1, metadataCacheDir = cacheDir)
+      val meta = readerCache.getMetadata(doc.sourceUri, doc.metadata.fileSizeBytes)
+      assertTrue(meta != null)
+      assertEquals(2, meta?.hatchCount)
+      assertEquals(1, meta?.solidCount)
+      assertEquals(2, meta?.hatchSkippedCount)
+      assertEquals(4, meta?.unsupportedCount)
+      assertEquals(2, meta?.proxyCount)
+    } finally {
+      cacheDir.deleteRecursively()
+    }
+  }
 }

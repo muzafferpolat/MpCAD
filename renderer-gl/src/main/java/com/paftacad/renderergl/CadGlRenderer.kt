@@ -43,8 +43,13 @@ class CadGlRenderer(
   @Volatile var lodPreference: LodPreference = LodPreference.AUTO
 
   private val reusableQuery = ArrayList<CadEntity>(4096)
+  private val reusableHatchQuery = ArrayList<CadEntity>(2048)
   private val reusableVisibleTexts = ArrayList<CadEntity.Text>(256)
   private val colorBuckets = HashMap<Int, FloatArrayBuilder>(16)
+
+  private companion object {
+    const val MAX_HATCH_SEGMENTS_PER_FRAME = 12_000
+  }
 
   private var vertexBuffer: FloatBuffer = allocateFloatBuffer(64 * 1024)
   private var lastTelemetryPostMs = 0L
@@ -347,10 +352,87 @@ class CadGlRenderer(
         visibleCount++
       }
 
+      // 2b. Separate quota-bounded HATCH/SOLID layer rendered only at LOD-2 (DETAIL) with bounds culling
+      val hatchIndex = doc.hatchSpatialIndex
+      if (lod == LodLevel.DETAIL && hatchIndex != null) {
+        hatchIndex.query(worldBounds, reusableHatchQuery)
+        val wbMinX = worldBounds.minX
+        val wbMaxX = worldBounds.maxX
+        val wbMinY = worldBounds.minY
+        val wbMaxY = worldBounds.maxY
+        var hatchSegmentsDrawn = 0
+
+        for (i in reusableHatchQuery.indices) {
+          if (hatchSegmentsDrawn >= MAX_HATCH_SEGMENTS_PER_FRAME) break
+          val entity = reusableHatchQuery[i]
+          if (layers.isNotEmpty() && entity.layer !in layers) continue
+          val spanPx = entity.bounds.maxSpan() * ppu
+          if (spanPx < 1.5) continue
+
+          val baseArgb = AciColors.toArgb(doc.resolveAciColor(entity), darkBackground)
+          val hatchArgb = Color.argb(
+            155,
+            Color.red(baseArgb),
+            Color.green(baseArgb),
+            Color.blue(baseArgb),
+          )
+          val builder = obtainBucket(hatchArgb)
+
+          when (entity) {
+            is CadEntity.HatchLine -> {
+              val s = entity.start
+              val e = entity.end
+              if ((s.x < wbMinX && e.x < wbMinX) ||
+                (s.x > wbMaxX && e.x > wbMaxX) ||
+                (s.y < wbMinY && e.y < wbMinY) ||
+                (s.y > wbMaxY && e.y > wbMaxY)
+              ) {
+                continue
+              }
+              builder.addSegment(
+                (s.x - cx).toFloat(),
+                (s.y - cy).toFloat(),
+                (e.x - cx).toFloat(),
+                (e.y - cy).toFloat(),
+              )
+              hatchSegmentsDrawn++
+              visibleCount++
+            }
+            is CadEntity.Polyline -> {
+              val pts = entity.points
+              val count = pts.size
+              val segCount = if (entity.closed && count > 2) count else count - 1
+              for (pIdx in 0 until segCount) {
+                if (hatchSegmentsDrawn >= MAX_HATCH_SEGMENTS_PER_FRAME) break
+                val a = pts[pIdx]
+                val b = pts[(pIdx + 1) % count]
+                if ((a.x < wbMinX && b.x < wbMinX) ||
+                  (a.x > wbMaxX && b.x > wbMaxX) ||
+                  (a.y < wbMinY && b.y < wbMinY) ||
+                  (a.y > wbMaxY && b.y > wbMaxY)
+                ) {
+                  continue
+                }
+                builder.addSegment(
+                  (a.x - cx).toFloat(),
+                  (a.y - cy).toFloat(),
+                  (b.x - cx).toFloat(),
+                  (b.y - cy).toFloat(),
+                )
+                hatchSegmentsDrawn++
+              }
+              visibleCount++
+            }
+            else -> Unit
+          }
+        }
+      }
+
       GLES20.glLineWidth(if (lod == LodLevel.DETAIL) 2.2f else 1.6f)
       colorBuckets.forEach { (color, builder) ->
         if (builder.size > 0) {
-          drawBucket(builder, color, if (lod == LodLevel.DETAIL) 2.2f else 1.6f)
+          val lineWidth = if (Color.alpha(color) < 220) 1.2f else if (lod == LodLevel.DETAIL) 2.2f else 1.6f
+          drawBucket(builder, color, lineWidth)
           drawCalls++
         }
       }

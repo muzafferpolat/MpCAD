@@ -63,11 +63,15 @@ data class DwgEntityCounts(
   val texts: Int = 0,
   val inserts: Int = 0,
   val layers: Int = 0,
+  val hatches: Int = 0,
+  val solids: Int = 0,
+  val hatchSkipped: Int = 0,
   val unsupportedSkipped: Int = 0,
   val proxySkipped: Int = 0,
   val isExperimentalPartial: Boolean = false,
 ) {
   val totalEntities: Int get() = lines + polylines + arcs + circles + texts + inserts
+  val totalFillEntities: Int get() = hatches + solids
   val totalSkipped: Int get() = unsupportedSkipped + proxySkipped
 }
 

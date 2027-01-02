@@ -116,12 +116,17 @@ data class RenderDocument(
   val entities: List<CadEntity>,
   val spatialIndex: SpatialIndex,
   val metadata: CadMetadata,
+  val hatchEntities: List<CadEntity> = emptyList(),
+  val hatchSpatialIndex: SpatialIndex? = null,
 ) {
   val isPartialLoad: Boolean
     get() = metadata.isExperimentalPartialLoad || metadata.isTruncated
 
   val skippedCount: Int
     get() = metadata.unsupportedEntityCount + metadata.proxyEntityCount
+
+  val totalFillCount: Int
+    get() = metadata.hatchCount + metadata.solidCount
 
   fun resolveAciColor(entity: CadEntity): Int {
     return if (entity.colorIndex == 256 || entity.colorIndex == 0) {

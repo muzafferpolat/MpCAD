@@ -24,6 +24,7 @@ data class ParseProgress(
  */
 class StreamingDxfParser(
   private val maxEntityLimit: Int = 250_000,
+  private val maxHatchLimit: Int = 80_000,
 ) {
   suspend fun parse(
     inputStream: InputStream,
@@ -38,6 +39,7 @@ class StreamingDxfParser(
 
     val layerCounts = hashMapOf<String, Int>()
     val entities = ArrayList<CadEntity>(2048)
+    val hatchEntities = ArrayList<CadEntity>(512)
     val warnings = ArrayList<String>()
 
     var dxfVersion = "AC1015"
@@ -49,6 +51,9 @@ class StreamingDxfParser(
     var isTruncated = false
     var unsupportedCount = 0
     var proxyCount = 0
+    var hatchCount = 0
+    var solidCount = 0
+    var hatchSkippedCount = 0
 
     val reader = BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8), 64 * 1024)
     reader.use { br ->
@@ -61,6 +66,10 @@ class StreamingDxfParser(
       var colorIndex = 256
       var x1 = 0.0; var y1 = 0.0
       var x2 = 0.0; var y2 = 0.0
+      var x3 = 0.0; var y3 = 0.0
+      var x4 = 0.0; var y4 = 0.0
+      var hasCorner3 = false
+      var hasCorner4 = false
       var radius = 0.0
       var startAngle = 0.0; var endAngle = 360.0
       var textHeight = 120.0
@@ -95,13 +104,14 @@ class StreamingDxfParser(
 
       fun commitLayerIfPending() {
         if (inLayerEntry && pendingLayerName.isNotEmpty()) {
+          val normalizedLayer = CadTextNormalizer.normalizeLayerName(pendingLayerName)
           val isOff = pendingLayerColor < 0
           val isFrozen = (pendingLayerFlags and 1) != 0
-          layers[pendingLayerName] = CadLayer(
-            name = pendingLayerName,
+          layers[normalizedLayer] = CadLayer(
+            name = normalizedLayer,
             aciColor = kotlin.math.abs(pendingLayerColor).coerceIn(1, 255),
             isVisible = !isOff && !isFrozen,
-            entityCount = layerCounts[pendingLayerName] ?: 0,
+            entityCount = layerCounts[normalizedLayer] ?: 0,
             isFrozen = isFrozen,
           )
         }
@@ -111,12 +121,7 @@ class StreamingDxfParser(
         pendingLayerFlags = 0
       }
 
-      fun recordEntity(entity: CadEntity) {
-        if (entities.size >= maxEntityLimit) {
-          isTruncated = true
-          return
-        }
-        entities.add(entity)
+      fun registerLayerAndBounds(entity: CadEntity) {
         layerCounts[entity.layer] = (layerCounts[entity.layer] ?: 0) + 1
         if (entity.layer !in layers) {
           layers[entity.layer] = CadLayer(name = entity.layer, aciColor = 7, isVisible = true)
@@ -129,6 +134,25 @@ class StreamingDxfParser(
         ) {
           globalBounds = globalBounds.union(entity.bounds)
         }
+      }
+
+      fun recordEntity(entity: CadEntity) {
+        if (entities.size >= maxEntityLimit) {
+          isTruncated = true
+          return
+        }
+        entities.add(entity)
+        registerLayerAndBounds(entity)
+      }
+
+      fun recordHatchEntity(entity: CadEntity): Boolean {
+        if (hatchEntities.size >= maxHatchLimit) {
+          hatchSkippedCount++
+          return false
+        }
+        hatchEntities.add(entity)
+        registerLayerAndBounds(entity)
+        return true
       }
 
       fun isFineLayer(name: String): Boolean {
@@ -250,7 +274,8 @@ class StreamingDxfParser(
             }
           }
           "TEXT", "MTEXT" -> {
-            val cleaned = cleanMText(textValue)
+            val isMText = entityType == "MTEXT"
+            val cleaned = CadTextNormalizer.normalize(textValue, isMText = isMText)
             if (cleaned.isNotBlank()) {
               recordEntity(
                 CadEntity.Text(
@@ -261,7 +286,7 @@ class StreamingDxfParser(
                   height = max(textHeight, 10.0),
                   text = cleaned,
                   rotationDeg = rotationDeg,
-                  isMText = (entityType == "MTEXT"),
+                  isMText = isMText,
                   isFineDetail = true,
                 ),
               )
@@ -293,29 +318,43 @@ class StreamingDxfParser(
             )
           }
           "SOLID" -> {
-            val pts = listOf(PointD(x1, y1), PointD(x2, y2), PointD(x1, y2))
-            recordEntity(
-              CadEntity.Polyline(
-                id = entityIdCounter++,
-                layer = layerName,
-                colorIndex = colorIndex,
-                points = pts,
-                closed = true,
-                isFineDetail = true,
-              ),
-            )
-          }
-          "HATCH" -> {
-            hatchLines?.forEach { (s, e) ->
-              recordEntity(
-                CadEntity.HatchLine(
+            // DXF SOLID stores corners in bowtie order (1, 2, 4, 3 for closed perimeter)
+            val pts = when {
+              hasCorner3 && hasCorner4 -> listOf(PointD(x1, y1), PointD(x2, y2), PointD(x4, y4), PointD(x3, y3))
+              hasCorner3 -> listOf(PointD(x1, y1), PointD(x2, y2), PointD(x3, y3))
+              else -> listOf(PointD(x1, y1), PointD(x2, y2), PointD(x1, y2))
+            }
+            if (recordHatchEntity(
+                CadEntity.Polyline(
                   id = entityIdCounter++,
                   layer = layerName,
                   colorIndex = colorIndex,
-                  start = s,
-                  end = e,
+                  points = pts,
+                  closed = true,
+                  isFineDetail = true,
                 ),
               )
+            ) {
+              solidCount++
+            }
+          }
+          "HATCH" -> {
+            val lines = hatchLines
+            if (lines != null && lines.isNotEmpty()) {
+              for ((s, e) in lines) {
+                if (recordHatchEntity(
+                    CadEntity.HatchLine(
+                      id = entityIdCounter++,
+                      layer = layerName,
+                      colorIndex = colorIndex,
+                      start = s,
+                      end = e,
+                    ),
+                  )
+                ) {
+                  hatchCount++
+                }
+              }
             }
           }
           "ACAD_PROXY_ENTITY" -> proxyCount++
@@ -329,6 +368,8 @@ class StreamingDxfParser(
         layerName = "0"
         colorIndex = 256
         x1 = 0.0; y1 = 0.0; x2 = 0.0; y2 = 0.0
+        x3 = 0.0; y3 = 0.0; x4 = 0.0; y4 = 0.0
+        hasCorner3 = false; hasCorner4 = false
         radius = 0.0; startAngle = 0.0; endAngle = 360.0
         textHeight = 120.0; textValue = ""; rotationDeg = 0.0
         blockName = ""; insertScaleX = 1.0; insertScaleY = 1.0
@@ -432,7 +473,7 @@ class StreamingDxfParser(
           }
           "ENTITIES" -> {
             when (code) {
-              8 -> layerName = value.ifEmpty { "0" }
+              8 -> layerName = CadTextNormalizer.normalizeLayerName(value)
               62 -> colorIndex = value.toIntOrNull() ?: 256
               10 -> {
                 val v = value.toDoubleOrNull() ?: 0.0
@@ -488,6 +529,28 @@ class StreamingDxfParser(
                   y2 = v
                 }
               }
+              12 -> {
+                if (entityType == "SOLID") {
+                  x3 = value.toDoubleOrNull() ?: 0.0
+                  hasCorner3 = true
+                }
+              }
+              22 -> {
+                if (entityType == "SOLID") {
+                  y3 = value.toDoubleOrNull() ?: 0.0
+                }
+              }
+              13 -> {
+                if (entityType == "SOLID") {
+                  x4 = value.toDoubleOrNull() ?: 0.0
+                  hasCorner4 = true
+                }
+              }
+              23 -> {
+                if (entityType == "SOLID") {
+                  y4 = value.toDoubleOrNull() ?: 0.0
+                }
+              }
               40 -> {
                 val v = value.toDoubleOrNull() ?: 0.0
                 if (entityType == "TEXT" || entityType == "MTEXT") textHeight = v
@@ -538,6 +601,9 @@ class StreamingDxfParser(
       commitEntityIfPending()
     }
 
+    if (hatchSkippedCount > 0) {
+      warnings.add("Tarama kotası uygulandı: $hatchCount hatch, $solidCount solid alındı ($hatchSkippedCount sınır segmenti atlandı).")
+    }
     if (unsupportedCount > 0 || proxyCount > 0) {
       warnings.add("Atlanan nesneler: $unsupportedCount desteklenmeyen, $proxyCount proxy.")
     }
@@ -551,6 +617,7 @@ class StreamingDxfParser(
 
     val safeBounds = if (globalBounds.isEmpty) RectD(0.0, 0.0, 20000.0, 2500.0) else globalBounds
     val spatialIndex = Quadtree(safeBounds, entities)
+    val hatchSpatialIndex = if (hatchEntities.isNotEmpty()) Quadtree(safeBounds, hatchEntities) else null
     val unit = CadUnit.fromDxfCode(insUnitsCode)
     val durationMs = (System.nanoTime() - startNs) / 1_000_000L
 
@@ -572,6 +639,8 @@ class StreamingDxfParser(
       layers = finalizedLayers,
       entities = entities,
       spatialIndex = spatialIndex,
+      hatchEntities = hatchEntities,
+      hatchSpatialIndex = hatchSpatialIndex,
       metadata = CadMetadata(
         dxfVersion = dxfVersion,
         fileSizeBytes = if (fileSizeBytes > 0L) fileSizeBytes else bytesRead,
@@ -583,23 +652,12 @@ class StreamingDxfParser(
         isTruncated = isTruncated,
         unsupportedEntityCount = unsupportedCount,
         proxyEntityCount = proxyCount,
+        hatchCount = hatchCount,
+        solidCount = solidCount,
+        hatchSkippedCount = hatchSkippedCount,
         warnings = warnings,
         quadtreeStats = spatialIndex.stats,
       ),
     )
-  }
-
-  private fun cleanMText(raw: String): String {
-    return raw
-      .replace("\\P", " ")
-      .replace("\\p", " ")
-      .replace("%%C", "Ø")
-      .replace("%%c", "Ø")
-      .replace("%%D", "°")
-      .replace("%%P", "±")
-      .replace(Regex("\\\\[A-Za-z][^;]*;"), "")
-      .replace("{", "")
-      .replace("}", "")
-      .trim()
   }
 }
