@@ -34,7 +34,6 @@ import androidx.compose.material.icons.outlined.Straighten
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Straighten
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -64,11 +63,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.UserSettings
-import com.example.ui.ExportUiState
 import com.paftacad.cadcore.AciColors
-import com.paftacad.cadcore.CadDocument
 import com.paftacad.cadcore.PointD
-import com.paftacad.pdfexporter.PdfExportConfig
+import com.paftacad.cadcore.RenderDocument
 import com.paftacad.renderergl.CadGlViewport
 import com.paftacad.renderergl.CadViewportController
 import com.paftacad.renderergl.MeasurementState
@@ -76,14 +73,13 @@ import com.paftacad.renderergl.RenderTelemetry
 
 @Composable
 fun DxfViewerScreen(
-  document: CadDocument,
+  document: RenderDocument,
   visibleLayers: Set<String>,
   settings: UserSettings,
   showGrid: Boolean,
   showTelemetry: Boolean,
   measurement: MeasurementState,
   telemetry: RenderTelemetry,
-  exportState: ExportUiState,
   onBack: () -> Unit,
   onToggleLayer: (String) -> Unit,
   onSetAllLayers: (Boolean) -> Unit,
@@ -93,17 +89,11 @@ fun DxfViewerScreen(
   onClearMeasurement: () -> Unit,
   onMeasurementTap: (PointD) -> Unit,
   onTelemetryUpdate: (RenderTelemetry) -> Unit,
-  onExportImmediate: (PdfExportConfig) -> Unit,
-  onExportSaf: (PdfExportConfig) -> Unit,
-  onOpenExportedPdf: (android.net.Uri, String) -> Unit,
-  onShareExportedPdf: (android.net.Uri, String) -> Unit,
-  onResetExportState: () -> Unit,
 ) {
   BackHandler(onBack = onBack)
   val colors = MaterialTheme.colorScheme
   val controller = remember { CadViewportController() }
   var showLayerSheet by remember { mutableStateOf(false) }
-  var showExportSheet by remember { mutableStateOf(false) }
 
   Box(modifier = Modifier.fillMaxSize()) {
     // Full-bleed OpenGL ES 2.0 CAD Viewport
@@ -170,16 +160,6 @@ fun DxfViewerScreen(
               tint = if (showTelemetry) colors.primary else colors.onSurfaceVariant,
             )
           }
-          IconButton(
-            onClick = { showExportSheet = true },
-            modifier = Modifier.testTag("top_export_pdf_button"),
-          ) {
-            Icon(
-              imageVector = Icons.Rounded.PictureAsPdf,
-              contentDescription = "Vektörel PDF Aktar",
-              tint = colors.secondary,
-            )
-          }
         }
       }
 
@@ -190,22 +170,42 @@ fun DxfViewerScreen(
           color = colors.surface.copy(alpha = 0.84f),
           border = BorderStroke(1.dp, colors.outlineVariant),
         ) {
-          Row(
+          Column(
             modifier = Modifier
               .fillMaxWidth()
               .padding(horizontal = 12.dp, vertical = 7.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
           ) {
-            TelemetryStat("LOD", telemetry.lodLevel.label, colors.primary)
-            TelemetryStat(
-              "ÇİZİLEN",
-              "${telemetry.visibleEntityCount}/${telemetry.totalEntityCount}",
-              colors.onSurface,
-            )
-            TelemetryStat("ELEME", "%${telemetry.culledVerticesPercent}", colors.tertiary)
-            TelemetryStat("KARE", "${"%.1f".format(telemetry.frameTimeMs)}ms", colors.secondary)
-            TelemetryStat("ZOOM", "%${telemetry.zoomPercent}", colors.onSurface)
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              TelemetryStat("LOD", telemetry.lodLevel.label, colors.primary)
+              TelemetryStat(
+                "ÇİZİLEN",
+                "${telemetry.visibleEntityCount}/${telemetry.totalEntityCount}",
+                colors.onSurface,
+              )
+              TelemetryStat("ELEME", "%${telemetry.culledVerticesPercent}", colors.tertiary)
+              TelemetryStat("KARE", "${"%.1f".format(telemetry.frameTimeMs)}ms", colors.secondary)
+              TelemetryStat("ZOOM", "%${telemetry.zoomPercent}", colors.onSurface)
+            }
+            if (document.isPartialLoad || document.skippedCount > 0 || document.metadata.loadedFromCache) {
+              val statusParts = buildList {
+                if (document.metadata.loadedFromCache) add("Önbellekten açıldı")
+                if (document.metadata.isExperimentalPartialLoad) add("Deneysel/kısmi yükleme")
+                if (document.metadata.proxyEntityCount > 0) add("${document.metadata.proxyEntityCount} proxy")
+                if (document.metadata.unsupportedEntityCount > 0) add("${document.metadata.unsupportedEntityCount} desteklenmeyen atlandı")
+              }
+              Text(
+                text = statusParts.joinToString("  •  "),
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.secondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
           }
         }
       }
@@ -322,14 +322,6 @@ fun DxfViewerScreen(
           onClick = onToggleGrid,
           testTag = "dock_grid_button",
         )
-        DockToolButton(
-          icon = Icons.Rounded.PictureAsPdf,
-          label = "PDF Aktar",
-          selected = showExportSheet,
-          accentColor = colors.secondary,
-          onClick = { showExportSheet = true },
-          testTag = "dock_export_button",
-        )
       }
     }
   }
@@ -342,25 +334,6 @@ fun DxfViewerScreen(
       onToggleLayer = onToggleLayer,
       onSetAll = onSetAllLayers,
       onDismiss = { showLayerSheet = false },
-    )
-  }
-
-  if (showExportSheet) {
-    PdfExportSheet(
-      document = document,
-      visibleLayers = visibleLayers,
-      exportState = exportState,
-      onExportImmediate = onExportImmediate,
-      onExportSaf = onExportSaf,
-      onOpenExportedPdf = { uri, name ->
-        showExportSheet = false
-        onOpenExportedPdf(uri, name)
-      },
-      onShareExportedPdf = onShareExportedPdf,
-      onDismiss = {
-        showExportSheet = false
-        onResetExportState()
-      },
     )
   }
 }
@@ -429,7 +402,7 @@ private fun DockToolButton(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun LayerToggleSheet(
-  document: CadDocument,
+  document: RenderDocument,
   visibleLayers: Set<String>,
   darkTheme: Boolean,
   onToggleLayer: (String) -> Unit,

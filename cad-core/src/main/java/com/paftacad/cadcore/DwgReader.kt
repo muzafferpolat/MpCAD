@@ -8,13 +8,18 @@ import java.io.InputStream
  * Known AutoCAD DWG binary header magic codes.
  * Reference: public AutoCAD version header identifiers (AC1009..AC1032).
  */
-enum class DwgVersion(val code: String, val releaseLabel: String, val supportsDirectFallback: Boolean = false) {
+enum class DwgVersion(
+  val code: String,
+  val releaseLabel: String,
+  val supportsDirectFallback: Boolean = false,
+  val isExperimental: Boolean = false,
+) {
   R11_R12("AC1009", "AutoCAD R11 / R12", supportsDirectFallback = false),
   R13("AC1012", "AutoCAD R13", supportsDirectFallback = false),
   R14("AC1014", "AutoCAD R14", supportsDirectFallback = false),
   R2000("AC1015", "AutoCAD 2000–2002", supportsDirectFallback = true),
   R2004("AC1018", "AutoCAD 2004–2006", supportsDirectFallback = true),
-  R2007("AC1021", "AutoCAD 2007–2009", supportsDirectFallback = false), // Explicitly guarded for safe error reporting
+  R2007("AC1021", "AutoCAD 2007–2009 (Deneysel)", supportsDirectFallback = true, isExperimental = true),
   R2010("AC1024", "AutoCAD 2010–2012", supportsDirectFallback = true),
   R2013("AC1027", "AutoCAD 2013–2017", supportsDirectFallback = true),
   R2018("AC1032", "AutoCAD 2018–2025", supportsDirectFallback = true),
@@ -58,8 +63,12 @@ data class DwgEntityCounts(
   val texts: Int = 0,
   val inserts: Int = 0,
   val layers: Int = 0,
+  val unsupportedSkipped: Int = 0,
+  val proxySkipped: Int = 0,
+  val isExperimentalPartial: Boolean = false,
 ) {
   val totalEntities: Int get() = lines + polylines + arcs + circles + texts + inserts
+  val totalSkipped: Int get() = unsupportedSkipped + proxySkipped
 }
 
 /**
@@ -248,6 +257,9 @@ class LibreDwgNativeReader(
 
     val startNs = System.nanoTime()
     val sink = CadDocumentSinkBuilder(fileName, sourceUri, fileSizeBytes)
+    if (version.isExperimental) {
+      sink.onSummary(unsupportedSkipped = 0, proxySkipped = 0, isExperimentalPartial = true)
+    }
     val errorCode = DwgNativeBridge.parseFile(filePath, maxFileSizeBytes, sink)
     if (errorCode != DwgErrorCode.OK) {
       return@withContext DwgParseResult.UnsupportedOrFailed(
@@ -266,7 +278,7 @@ class LibreDwgNativeReader(
     }
 
     val durationMs = (System.nanoTime() - startNs) / 1_000_000L
-    val doc = sink.buildDocument(durationMs)
+    val doc = sink.buildDocument(durationMs, versionLabel = magic)
     DwgParseResult.Success(
       document = doc,
       version = version,
@@ -316,7 +328,11 @@ class LibreDwgNativeReader(
       DwgErrorCode.UNSUPPORTED_VERSION ->
         "$magic (${version.releaseLabel}) sürümü doğrudan DWG köprüsünde güvenli olarak desteklenmiyor (hata kodu: ${effectiveCode.nativeCode})."
       DwgErrorCode.NATIVE_LIBRARY_DISABLED ->
-        "$magic (${version.releaseLabel}) başlığı doğrulandı. Native LibreDWG kütüphanesi bu derlemede aktif olmadığı için geometri okunamıyor (DXF/PDF ile devam edebilirsiniz)."
+        if (version.isExperimental) {
+          "$magic (${version.releaseLabel}) deneysel/kısmi yükleme moduna alındı; ancak native LibreDWG köprüsü bu derlemede aktif değil."
+        } else {
+          "$magic (${version.releaseLabel}) başlığı doğrulandı. Native LibreDWG köprüsü bu derlemede aktif olmadığı için geometri okunamıyor."
+        }
       else ->
         "DWG dosyası doğrudan çözümlenemedi: ${effectiveCode.label} (kod: ${effectiveCode.nativeCode})."
     }
@@ -441,9 +457,9 @@ class DefaultDwgInspector(
       "Lisans uyumluluğu nedeniyle GPL-3.0 LibreDWG kaynak kodu varsayılan çekirdeğe gömülmemiştir. İsteğe bağlı C++/JNI sarmalayıcı (`cad-core/src/main/cpp`) izole biçimde tutulur."
 
     val DEFAULT_RECOMMENDATIONS = listOf(
-      "Çizimi AutoCAD / LibreCAD / ODA File Converter ile ASCII DXF (R2013/2018) veya Vektörel PDF formatına dönüştürüp açın.",
-      "20 metrelik statik paftalarda DXF aktarımı sırasında birim (\$INSUNITS) değerini mm veya cm olarak koruyun.",
-      "Harici bir dönüştürücü uygulamanız varsa DWG dosyasını doğrudan paylaşım menüsünden yönlendirin.",
+      "Native LibreDWG (arm64-v8a) içeren derleme ile DWG dosyalarını doğrudan açabilirsiniz.",
+      "AC1021 (AutoCAD 2007–2009) dosyaları deneysel/kısmi modda yüklenir; desteklenmeyen veya proxy nesneler çizimi durdurmadan raporlanır.",
+      "Alternatif olarak AutoCAD / LibreCAD ile ASCII DXF olarak kaydedip açabilirsiniz.",
     )
   }
 }

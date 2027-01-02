@@ -153,7 +153,7 @@ fun HomeScreen(
                 border = BorderStroke(1.dp, Color(0x6638BDF8)),
               ) {
                 Text(
-                  text = "OPENGLES 2.0 • STREAMING DXF • TILE PDF",
+                  text = "OPENGLES 2.0 • DWG & DXF MOTORU",
                   style = MaterialTheme.typography.labelSmall,
                   color = Color(0xFFBAE6FD),
                   modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -297,9 +297,9 @@ fun HomeScreen(
         ) {
           item { EnginePill(Icons.Rounded.Speed, "Quadtree + LOD") }
           item { EnginePill(Icons.Rounded.Layers, "Katman & Ölçüm") }
-          item { EnginePill(Icons.Rounded.PictureAsPdf, "Vektör Şerit PDF") }
-          item { EnginePill(Icons.Rounded.AutoAwesomeMosaic, "Tile LRU Cache") }
-          item { EnginePill(Icons.Rounded.Memory, "GPL-Free DWG") }
+          item { EnginePill(Icons.Rounded.Memory, "RenderDocument") }
+          item { EnginePill(Icons.Rounded.AutoAwesomeMosaic, "120 MB Önbellek") }
+          item { EnginePill(Icons.Rounded.Architecture, "AC1021 Kısmi Yük") }
         }
       }
 
@@ -325,7 +325,10 @@ fun HomeScreen(
         }
       }
 
-      if (recentFiles.isEmpty()) {
+      val cadRecents = recentFiles.filter {
+        it.format.equals("DXF", ignoreCase = true) || it.format.equals("DWG", ignoreCase = true)
+      }
+      if (cadRecents.isEmpty()) {
         item {
           Surface(
             modifier = Modifier
@@ -372,7 +375,7 @@ fun HomeScreen(
           }
         }
       } else {
-        items(recentFiles, key = { it.uriString }) { entry ->
+        items(cadRecents, key = { it.uriString }) { entry ->
           RecentFileCard(
             entry = entry,
             onClick = { onOpenRecent(entry) },

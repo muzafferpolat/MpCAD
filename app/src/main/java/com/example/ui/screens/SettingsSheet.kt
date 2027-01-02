@@ -71,16 +71,9 @@ fun SettingsSheet(
 
       SettingToggleRow(
         title = "Performans & LOD Göstergesi",
-        subtitle = "Görünür nesne sayısı, eleme yüzdesi ve kare süresini göster",
+        subtitle = "Görünür nesne sayısı, eleme yüzdesi, önbellek ve kısmi yükleme bilgisini göster",
         checked = settings.showTelemetryHud,
         onCheckedChange = { checked -> onUpdate { it.copy(showTelemetryHud = checked) } },
-      )
-
-      SettingToggleRow(
-        title = "Düşük RAM PDF Koruması (RGB_565)",
-        subtitle = "Tile önbelleğini sınırlar ve bellek kullanımını yarıya indirir",
-        checked = settings.forceLowRamPdfMode,
-        onCheckedChange = { checked -> onUpdate { it.copy(forceLowRamPdfMode = checked) } },
       )
 
       HorizontalDivider(color = colors.outlineVariant)
@@ -129,7 +122,7 @@ fun SettingsSheet(
         color = colors.primary,
       )
       Text(
-        text = ":cad-core • :renderer-gl • :pdf-exporter • :pdf-viewer\nVarsayılan çekirdek GPL-3.0 bağımlılık içermez; DWG adaptörleri DwgReader arayüzü arkasında izoledir.",
+        text = ":cad-core • :renderer-gl (RenderDocument)\nDWG/DXF katmanları, polyline/bulge, arc, circle, text/mtext ve insert dönüşümleri ortak modelde işlenir. AC1021 dosyaları deneysel/kısmi modda yüklenir.",
         style = MaterialTheme.typography.bodyMedium,
         color = colors.onSurfaceVariant,
       )

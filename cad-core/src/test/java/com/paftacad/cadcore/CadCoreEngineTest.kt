@@ -56,7 +56,7 @@ class CadCoreEngineTest {
   }
 
   @Test
-  fun libreDwgReader_returnsUnsupportedVersionForAc1021() = runTest {
+  fun libreDwgReader_allowsAc1021ExperimentalModeWhenNativeDisabled() = runTest {
     val ac1021 = "AC1021\u0000\u0000\u0000\u0000\u0001\u0002".toByteArray(Charsets.US_ASCII)
     val result = LibreDwgNativeReader().read(
       ByteArrayInputStream(ac1021),
@@ -66,9 +66,10 @@ class CadCoreEngineTest {
     )
 
     assertTrue(result is DwgParseResult.UnsupportedOrFailed)
-    val unsupported = result as DwgParseResult.UnsupportedOrFailed
-    assertEquals(DwgVersion.R2007, unsupported.version)
-    assertEquals(DwgErrorCode.UNSUPPORTED_VERSION, unsupported.errorCode)
+    val failed = result as DwgParseResult.UnsupportedOrFailed
+    assertEquals(DwgVersion.R2007, failed.version)
+    assertTrue(failed.version.isExperimental)
+    assertEquals(DwgErrorCode.NATIVE_LIBRARY_DISABLED, failed.errorCode)
   }
 
   @Test
@@ -83,7 +84,7 @@ class CadCoreEngineTest {
     )
     assertTrue(ac1021Result is DwgParseResult.UnsupportedOrFailed)
     assertEquals(
-      DwgErrorCode.UNSUPPORTED_VERSION,
+      DwgErrorCode.NATIVE_LIBRARY_DISABLED,
       (ac1021Result as DwgParseResult.UnsupportedOrFailed).errorCode,
     )
 
@@ -123,15 +124,22 @@ class CadCoreEngineTest {
   }
 
   @Test
-  fun sinkBuilder_assemblesAllSupportedDwgEntityTypes() {
+  fun sinkBuilder_assemblesAllSupportedEntitiesBulgesAndSummary() {
     val sink = CadDocumentSinkBuilder("sample.dwg", "file://sample.dwg", 1024L)
     sink.onLayer("KOLON", 4, isVisible = true, isFrozen = false)
     sink.onLine("KOLON", 4, 0.0, 0.0, 1000.0, 0.0)
-    sink.onPolyline("KOLON", 4, doubleArrayOf(0.0, 0.0, 500.0, 0.0, 500.0, 500.0), true)
+    sink.onPolylineWithBulges(
+      "KOLON",
+      4,
+      doubleArrayOf(0.0, 0.0, 500.0, 0.0, 500.0, 500.0),
+      doubleArrayOf(0.5, 0.0, 0.0),
+      true,
+    )
     sink.onArc("KOLON", 2, 100.0, 100.0, 50.0, 0.0, 90.0)
     sink.onCircle("KOLON", 1, 200.0, 200.0, 40.0)
     sink.onText("KOLON", 7, 10.0, 20.0, 50.0, 0.0, "S101")
-    sink.onInsert("KOLON", 3, "KOLON_BLOK", 250.0, 250.0, 1.0, 1.0, 0.0)
+    sink.onInsert("KOLON", 3, "KOLON_BLOK", 250.0, 250.0, 2.0, 1.5, 45.0)
+    sink.onSummary(unsupportedSkipped = 14, proxySkipped = 3, isExperimentalPartial = true)
 
     val counts = sink.counts()
     assertEquals(1, counts.lines)
@@ -141,10 +149,23 @@ class CadCoreEngineTest {
     assertEquals(1, counts.texts)
     assertEquals(1, counts.inserts)
     assertEquals(6, counts.totalEntities)
+    assertEquals(14, counts.unsupportedSkipped)
+    assertEquals(3, counts.proxySkipped)
+    assertEquals(17, counts.totalSkipped)
+    assertTrue(counts.isExperimentalPartial)
 
-    val doc = sink.buildDocument(parseDurationMs = 12L)
+    val doc = sink.buildDocument(parseDurationMs = 12L, versionLabel = "AC1021")
     assertEquals(CadFormat.DWG, doc.format)
     assertEquals(6, doc.metadata.entityCount)
+    assertTrue(doc.isPartialLoad)
+    assertEquals(17, doc.skippedCount)
     assertTrue(doc.layers.containsKey("KOLON"))
+
+    val cache = RenderDocumentCache(maxMemoryEntries = 1)
+    cache.put(doc)
+    val hit = cache.get(doc.sourceUri, doc.metadata.fileSizeBytes)
+    assertTrue(hit != null)
+    assertEquals(doc.name, hit?.name)
+    assertEquals(17, cache.getMetadata(doc.sourceUri, doc.metadata.fileSizeBytes)?.let { it.unsupportedCount + it.proxyCount })
   }
 }

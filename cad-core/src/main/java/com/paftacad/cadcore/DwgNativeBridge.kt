@@ -8,15 +8,23 @@ interface DwgGeometrySink {
   fun onLayer(name: String, aciColor: Int, isVisible: Boolean, isFrozen: Boolean)
   fun onLine(layer: String, aciColor: Int, x1: Double, y1: Double, x2: Double, y2: Double)
   fun onPolyline(layer: String, aciColor: Int, coordsXY: DoubleArray, closed: Boolean)
+  fun onPolylineWithBulges(
+    layer: String,
+    aciColor: Int,
+    coordsXY: DoubleArray,
+    bulges: DoubleArray,
+    closed: Boolean,
+  ) = onPolyline(layer, aciColor, coordsXY, closed)
   fun onArc(layer: String, aciColor: Int, cx: Double, cy: Double, radius: Double, startAngleDeg: Double, endAngleDeg: Double)
   fun onCircle(layer: String, aciColor: Int, cx: Double, cy: Double, radius: Double)
   fun onText(layer: String, aciColor: Int, x: Double, y: Double, height: Double, rotationDeg: Double, value: String)
   fun onInsert(layer: String, aciColor: Int, blockName: String, x: Double, y: Double, scaleX: Double, scaleY: Double, rotationDeg: Double)
+  fun onSummary(unsupportedSkipped: Int, proxySkipped: Int, isExperimentalPartial: Boolean) = Unit
 }
 
 /**
- * Safe Kotlin accumulator implementing [DwgGeometrySink] that builds a [CadDocument] + [Quadtree]
- * compatible with `:renderer-gl` and `:pdf-exporter`.
+ * Safe Kotlin accumulator implementing [DwgGeometrySink] that builds a unified [RenderDocument]
+ * + [Quadtree] compatible with `:renderer-gl`.
  */
 class CadDocumentSinkBuilder(
   private val fileName: String,
@@ -38,6 +46,9 @@ class CadDocumentSinkBuilder(
   var circles = 0; private set
   var texts = 0; private set
   var inserts = 0; private set
+  var unsupportedSkipped = 0; private set
+  var proxySkipped = 0; private set
+  var isExperimentalPartial = false; private set
 
   override fun onLayer(name: String, aciColor: Int, isVisible: Boolean, isFrozen: Boolean) {
     val cleanName = name.ifBlank { "0" }
@@ -56,6 +67,16 @@ class CadDocumentSinkBuilder(
   }
 
   override fun onPolyline(layer: String, aciColor: Int, coordsXY: DoubleArray, closed: Boolean) {
+    onPolylineWithBulges(layer, aciColor, coordsXY, DoubleArray(0), closed)
+  }
+
+  override fun onPolylineWithBulges(
+    layer: String,
+    aciColor: Int,
+    coordsXY: DoubleArray,
+    bulges: DoubleArray,
+    closed: Boolean,
+  ) {
     if (coordsXY.size < 4) return
     val pts = ArrayList<PointD>(coordsXY.size / 2)
     var i = 0
@@ -63,7 +84,8 @@ class CadDocumentSinkBuilder(
       pts.add(PointD(coordsXY[i], coordsXY[i + 1]))
       i += 2
     }
-    if (addEntity(CadEntity.Polyline(nextId++, layer.ifBlank { "0" }, aciColor, pts, closed))) {
+    val bulgeList = if (bulges.any { kotlin.math.abs(it) > 1e-6 }) bulges.toList() else emptyList()
+    if (addEntity(CadEntity.Polyline(nextId++, layer.ifBlank { "0" }, aciColor, pts, closed, bulgeList))) {
       polylines++
     }
   }
@@ -120,6 +142,12 @@ class CadDocumentSinkBuilder(
     }
   }
 
+  override fun onSummary(unsupportedSkipped: Int, proxySkipped: Int, isExperimentalPartial: Boolean) {
+    this.unsupportedSkipped = unsupportedSkipped.coerceAtLeast(0)
+    this.proxySkipped = proxySkipped.coerceAtLeast(0)
+    this.isExperimentalPartial = this.isExperimentalPartial || isExperimentalPartial
+  }
+
   private fun addEntity(entity: CadEntity): Boolean {
     if (entities.size >= maxEntities) {
       truncated = true
@@ -149,20 +177,33 @@ class CadDocumentSinkBuilder(
     texts = texts,
     inserts = inserts,
     layers = layers.size,
+    unsupportedSkipped = unsupportedSkipped,
+    proxySkipped = proxySkipped,
+    isExperimentalPartial = isExperimentalPartial,
   )
 
-  fun buildDocument(parseDurationMs: Long, units: CadUnit = CadUnit.MILLIMETERS): CadDocument {
+  fun buildDocument(
+    parseDurationMs: Long,
+    units: CadUnit = CadUnit.MILLIMETERS,
+    versionLabel: String = "DWG",
+  ): RenderDocument {
     val finalizedLayers = layers.mapValues { (name, layer) ->
       layer.copy(entityCount = layerCounts[name] ?: 0)
     }
     val safeBounds = if (globalBounds.isEmpty) RectD(0.0, 0.0, 20000.0, 2400.0) else globalBounds
     val spatialIndex = Quadtree(safeBounds, entities)
-    val warnings = if (truncated) {
-      listOf("DWG bellek koruması nedeniyle $maxEntities nesne sınırında kesildi.")
-    } else {
-      emptyList()
+    val warnings = buildList {
+      if (isExperimentalPartial) {
+        add("Deneysel/kısmi DWG yükleme modu kullanıldı ($versionLabel).")
+      }
+      if (proxySkipped > 0 || unsupportedSkipped > 0) {
+        add("Atlanan nesneler: $unsupportedSkipped desteklenmeyen, $proxySkipped proxy.")
+      }
+      if (truncated) {
+        add("DWG bellek koruması nedeniyle $maxEntities nesne sınırında kesildi.")
+      }
     }
-    return CadDocument(
+    return RenderDocument(
       name = fileName,
       sourceUri = sourceUri,
       format = CadFormat.DWG,
@@ -171,7 +212,7 @@ class CadDocumentSinkBuilder(
       entities = entities,
       spatialIndex = spatialIndex,
       metadata = CadMetadata(
-        dxfVersion = "DWG",
+        dxfVersion = versionLabel,
         fileSizeBytes = fileSizeBytes,
         entityCount = entities.size,
         parseDurationMs = parseDurationMs,
@@ -179,6 +220,9 @@ class CadDocumentSinkBuilder(
         widthMeters = safeBounds.width * units.metersPerUnit,
         heightMeters = safeBounds.height * units.metersPerUnit,
         isTruncated = truncated,
+        isExperimentalPartialLoad = isExperimentalPartial,
+        unsupportedEntityCount = unsupportedSkipped,
+        proxyEntityCount = proxySkipped,
         warnings = warnings,
         quadtreeStats = spatialIndex.stats,
       ),

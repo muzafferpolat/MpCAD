@@ -80,10 +80,7 @@ class MainActivity : ComponentActivity() {
       val showTelemetry by viewModel.showTelemetry.collectAsStateWithLifecycle()
       val measurement by viewModel.measurement.collectAsStateWithLifecycle()
       val telemetry by viewModel.renderTelemetry.collectAsStateWithLifecycle()
-      val exportState by viewModel.exportState.collectAsStateWithLifecycle()
-
       var showSettings by remember { mutableStateOf(false) }
-      var pendingSafName by remember { mutableStateOf("pafta_vektorel.pdf") }
       val snackbarHostState = remember { SnackbarHostState() }
 
       val openAnyDocLauncher = rememberLauncherForActivityResult(
@@ -99,14 +96,6 @@ class MainActivity : ComponentActivity() {
       ) { uri ->
         if (uri != null) {
           viewModel.openUri(uri, persistPermission = true)
-        }
-      }
-
-      val createPdfLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/pdf"),
-      ) { uri ->
-        if (uri != null) {
-          viewModel.exportPdfToSafUri(uri, pendingSafName)
         }
       }
 
@@ -148,7 +137,6 @@ class MainActivity : ComponentActivity() {
                 showTelemetry = showTelemetry,
                 measurement = measurement,
                 telemetry = telemetry,
-                exportState = exportState,
                 onBack = viewModel::goHome,
                 onToggleLayer = viewModel::toggleLayer,
                 onSetAllLayers = { visible -> viewModel.setAllLayersVisible(active.document, visible) },
@@ -158,17 +146,6 @@ class MainActivity : ComponentActivity() {
                 onClearMeasurement = viewModel::clearMeasurement,
                 onMeasurementTap = viewModel::onMeasurementTap,
                 onTelemetryUpdate = viewModel::updateRenderTelemetry,
-                onExportImmediate = viewModel::exportAndPreviewImmediately,
-                onExportSaf = { config ->
-                  val base = active.document.name.substringBeforeLast('.')
-                  val suffix = if (config.mode == com.paftacad.pdfexporter.PdfExportMode.SINGLE_STRIP) "tek_parca" else "paftali"
-                  pendingSafName = "${base}_${suffix}.pdf"
-                  viewModel.prepareExportConfig(config)
-                  createPdfLauncher.launch(pendingSafName)
-                },
-                onOpenExportedPdf = viewModel::openExportedPdf,
-                onShareExportedPdf = { uri, name -> shareUri(uri, "application/pdf", name) },
-                onResetExportState = viewModel::resetExportState,
               )
             }
 
@@ -188,7 +165,7 @@ class MainActivity : ComponentActivity() {
                 parseResult = active.result,
                 onBack = viewModel::goHome,
                 onOpenConvertedDxfOrPdf = {
-                  openConvertedLauncher.launch(arrayOf("application/pdf", "application/dxf", "image/vnd.dxf", "*/*"))
+                  openConvertedLauncher.launch(arrayOf("*/*"))
                 },
                 onShareToExternalConverter = { uriStr, fileName ->
                   shareUri(Uri.parse(uriStr), "application/acad", fileName)

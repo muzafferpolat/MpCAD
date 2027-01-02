@@ -31,7 +31,7 @@ class StreamingDxfParser(
     sourceUri: String,
     fileSizeBytes: Long = 0L,
     onProgress: ((ParseProgress) -> Unit)? = null,
-  ): CadDocument = withContext(Dispatchers.IO) {
+  ): RenderDocument = withContext(Dispatchers.IO) {
     val startNs = System.nanoTime()
     val layers = linkedMapOf<String, CadLayer>()
     layers["0"] = CadLayer(name = "0", aciColor = 7, isVisible = true)
@@ -47,6 +47,8 @@ class StreamingDxfParser(
     var lastProgressReportNs = startNs
     var entityIdCounter = 1
     var isTruncated = false
+    var unsupportedCount = 0
+    var proxyCount = 0
 
     val reader = BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8), 64 * 1024)
     reader.use { br ->
@@ -64,14 +66,20 @@ class StreamingDxfParser(
       var textHeight = 120.0
       var textValue = ""
       var rotationDeg = 0.0
+      var blockName = ""
+      var insertScaleX = 1.0
+      var insertScaleY = 1.0
       var polyClosed = false
       var polyPoints: ArrayList<PointD>? = null
+      var polyBulges: ArrayList<Double>? = null
       var pendingPolyX: Double? = null
+      var pendingPolyBulge: Double = 0.0
       var inLegacyPolyline = false
       var legacyPolyLayer = "0"
       var legacyPolyColor = 256
       var legacyPolyClosed = false
       var legacyPolyPoints: ArrayList<PointD>? = null
+      var legacyPolyBulges: ArrayList<Double>? = null
 
       // Active LAYER table entry state
       var inLayerEntry = false
@@ -136,7 +144,9 @@ class StreamingDxfParser(
         val px = pendingPolyX
         if (px != null && polyPoints != null) {
           polyPoints!!.add(PointD(px, y1))
+          polyBulges?.add(pendingPolyBulge)
           pendingPolyX = null
+          pendingPolyBulge = 0.0
         }
       }
 
@@ -159,6 +169,7 @@ class StreamingDxfParser(
             flushPendingVertex()
             val pts = polyPoints
             if (pts != null && pts.size >= 2) {
+              val blgs = polyBulges?.takeIf { list -> list.any { kotlin.math.abs(it) > 1e-6 } } ?: emptyList()
               recordEntity(
                 CadEntity.Polyline(
                   id = entityIdCounter++,
@@ -166,6 +177,7 @@ class StreamingDxfParser(
                   colorIndex = colorIndex,
                   points = pts,
                   closed = polyClosed,
+                  bulges = blgs,
                   isFineDetail = fine,
                 ),
               )
@@ -177,16 +189,19 @@ class StreamingDxfParser(
             legacyPolyColor = colorIndex
             legacyPolyClosed = polyClosed
             legacyPolyPoints = ArrayList()
+            legacyPolyBulges = ArrayList()
           }
           "VERTEX" -> {
             if (inLegacyPolyline) {
               legacyPolyPoints?.add(PointD(x1, y1))
+              legacyPolyBulges?.add(pendingPolyBulge)
             }
           }
           "SEQEND" -> {
             if (inLegacyPolyline) {
               val pts = legacyPolyPoints
               if (pts != null && pts.size >= 2) {
+                val blgs = legacyPolyBulges?.takeIf { list -> list.any { kotlin.math.abs(it) > 1e-6 } } ?: emptyList()
                 recordEntity(
                   CadEntity.Polyline(
                     id = entityIdCounter++,
@@ -194,12 +209,14 @@ class StreamingDxfParser(
                     colorIndex = legacyPolyColor,
                     points = pts,
                     closed = legacyPolyClosed,
+                    bulges = blgs,
                     isFineDetail = isFineLayer(legacyPolyLayer),
                   ),
                 )
               }
               inLegacyPolyline = false
               legacyPolyPoints = null
+              legacyPolyBulges = null
             }
           }
           "CIRCLE" -> {
@@ -244,10 +261,26 @@ class StreamingDxfParser(
                   height = max(textHeight, 10.0),
                   text = cleaned,
                   rotationDeg = rotationDeg,
+                  isMText = (entityType == "MTEXT"),
                   isFineDetail = true,
                 ),
               )
             }
+          }
+          "INSERT" -> {
+            recordEntity(
+              CadEntity.Insert(
+                id = entityIdCounter++,
+                layer = layerName,
+                colorIndex = colorIndex,
+                blockName = blockName.ifBlank { "BLOCK" },
+                position = PointD(x1, y1),
+                scaleX = if (insertScaleX == 0.0) 1.0 else insertScaleX,
+                scaleY = if (insertScaleY == 0.0) 1.0 else insertScaleY,
+                rotationDeg = rotationDeg,
+                isFineDetail = fine,
+              ),
+            )
           }
           "POINT" -> {
             recordEntity(
@@ -285,6 +318,12 @@ class StreamingDxfParser(
               )
             }
           }
+          "ACAD_PROXY_ENTITY" -> proxyCount++
+          else -> {
+            if (entityType != "ENDSEC" && entityType != "EOF") {
+              unsupportedCount++
+            }
+          }
         }
         entityType = ""
         layerName = "0"
@@ -292,7 +331,9 @@ class StreamingDxfParser(
         x1 = 0.0; y1 = 0.0; x2 = 0.0; y2 = 0.0
         radius = 0.0; startAngle = 0.0; endAngle = 360.0
         textHeight = 120.0; textValue = ""; rotationDeg = 0.0
-        polyClosed = false; polyPoints = null; pendingPolyX = null
+        blockName = ""; insertScaleX = 1.0; insertScaleY = 1.0
+        polyClosed = false; polyPoints = null; polyBulges = null
+        pendingPolyX = null; pendingPolyBulge = 0.0
         hatchLines = null; hatchPrevX = null; hatchPrevY = null
       }
 
@@ -345,6 +386,7 @@ class StreamingDxfParser(
                 entityType = value
                 if (value == "LWPOLYLINE") {
                   polyPoints = ArrayList(8)
+                  polyBulges = ArrayList(8)
                 } else if (value == "HATCH") {
                   hatchLines = ArrayList(16)
                 }
@@ -403,13 +445,16 @@ class StreamingDxfParser(
                   x1 = v
                 }
               }
+              2 -> if (entityType == "INSERT") blockName = value
               20 -> {
                 val v = value.toDoubleOrNull() ?: 0.0
                 if (entityType == "LWPOLYLINE") {
                   val px = pendingPolyX
                   if (px != null) {
                     polyPoints?.add(PointD(px, v))
+                    polyBulges?.add(0.0)
                     pendingPolyX = null
+                    pendingPolyBulge = 0.0
                   }
                 } else if (entityType == "HATCH") {
                   val px = hatchPrevX
@@ -448,9 +493,28 @@ class StreamingDxfParser(
                 if (entityType == "TEXT" || entityType == "MTEXT") textHeight = v
                 else radius = v
               }
+              41 -> {
+                val v = value.toDoubleOrNull() ?: 1.0
+                if (entityType == "INSERT") insertScaleX = v
+              }
+              42 -> {
+                val v = value.toDoubleOrNull() ?: 0.0
+                when (entityType) {
+                  "LWPOLYLINE" -> {
+                    val blgs = polyBulges
+                    if (pendingPolyX != null) {
+                      pendingPolyBulge = v
+                    } else if (blgs != null && blgs.isNotEmpty()) {
+                      blgs[blgs.lastIndex] = v
+                    }
+                  }
+                  "VERTEX" -> pendingPolyBulge = v
+                  "INSERT" -> insertScaleY = v
+                }
+              }
               50 -> {
                 val v = value.toDoubleOrNull() ?: 0.0
-                if (entityType == "TEXT" || entityType == "MTEXT") rotationDeg = v
+                if (entityType == "TEXT" || entityType == "MTEXT" || entityType == "INSERT") rotationDeg = v
                 else startAngle = v
               }
               51 -> endAngle = value.toDoubleOrNull() ?: 360.0
@@ -474,6 +538,9 @@ class StreamingDxfParser(
       commitEntityIfPending()
     }
 
+    if (unsupportedCount > 0 || proxyCount > 0) {
+      warnings.add("Atlanan nesneler: $unsupportedCount desteklenmeyen, $proxyCount proxy.")
+    }
     if (isTruncated) {
       warnings.add("Dosya bellek güvenliği nedeniyle $maxEntityLimit nesne sınırında kesildi.")
     }
@@ -497,7 +564,7 @@ class StreamingDxfParser(
       ),
     )
 
-    CadDocument(
+    RenderDocument(
       name = displayName,
       sourceUri = sourceUri,
       format = CadFormat.DXF,
@@ -514,6 +581,8 @@ class StreamingDxfParser(
         widthMeters = safeBounds.width * unit.metersPerUnit,
         heightMeters = safeBounds.height * unit.metersPerUnit,
         isTruncated = isTruncated,
+        unsupportedEntityCount = unsupportedCount,
+        proxyEntityCount = proxyCount,
         warnings = warnings,
         quadtreeStats = spatialIndex.stats,
       ),

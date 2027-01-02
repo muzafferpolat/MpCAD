@@ -17,6 +17,7 @@ import com.paftacad.cadcore.DwgReaderRegistry
 import com.paftacad.cadcore.DwgVersion
 import com.paftacad.cadcore.ParseProgress
 import com.paftacad.cadcore.PointD
+import com.paftacad.cadcore.RenderDocument
 import com.paftacad.cadcore.SampleDxfGenerator
 import com.paftacad.pdfexporter.ExportProgress
 import com.paftacad.pdfexporter.ExportResult
@@ -40,7 +41,7 @@ import java.io.FileOutputStream
 
 sealed class AppScreen {
   data object Home : AppScreen()
-  data class DxfViewer(val document: CadDocument) : AppScreen()
+  data class DxfViewer(val document: RenderDocument) : AppScreen()
   data class PdfViewer(val uri: Uri, val displayName: String) : AppScreen()
   data class DwgWarning(val result: DwgParseResult) : AppScreen()
 }
@@ -180,6 +181,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private fun openDxfUri(uri: Uri, displayName: String, fileSize: Long, isSample: Boolean) {
     activeParseJob?.cancel()
     activeParseJob = viewModelScope.launch {
+      val cached = app.renderCache.get(uri.toString(), fileSize)
+      if (cached != null) {
+        presentDocument(cached.copy(metadata = cached.metadata.copy(loadedFromCache = true)))
+        return@launch
+      }
+
       _loading.value = LoadingState(displayName)
       try {
         val stream = withContext(Dispatchers.IO) {
@@ -194,12 +201,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ) { progress ->
           _loading.value = LoadingState(displayName, progress)
         }
+        app.renderCache.put(doc)
+        val skippedNote = if (doc.skippedCount > 0) " • ${doc.skippedCount} atlandı" else ""
         recordRecent(
           uriString = uri.toString(),
           displayName = displayName,
           format = "DXF",
           sizeBytes = doc.metadata.fileSizeBytes,
-          summary = "${doc.metadata.entityCount} nesne • ${doc.layers.size} katman",
+          summary = "${doc.metadata.entityCount} nesne • ${doc.layers.size} katman$skippedNote",
           isSample = isSample,
         )
         presentDocument(doc)
@@ -216,6 +225,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private fun inspectDwgUri(uri: Uri, displayName: String, fileSize: Long) {
     activeParseJob?.cancel()
     activeParseJob = viewModelScope.launch {
+      val cached = app.renderCache.get(uri.toString(), fileSize)
+      if (cached != null) {
+        presentDocument(cached.copy(metadata = cached.metadata.copy(loadedFromCache = true)))
+        return@launch
+      }
+
       _loading.value = LoadingState(displayName)
       try {
         val reader = DwgReaderRegistry.activeReader()
@@ -262,12 +277,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         when (result) {
           is DwgParseResult.Success -> {
+            app.renderCache.put(result.document)
+            val partialTag = if (result.entityCounts.isExperimentalPartial) " • Kısmi" else ""
+            val skipTag = if (result.entityCounts.totalSkipped > 0) " • ${result.entityCounts.totalSkipped} atlandı" else ""
             recordRecent(
               uriString = uri.toString(),
               displayName = displayName,
               format = "DWG",
               sizeBytes = fileSize,
-              summary = "${result.rawHeaderCode} • ${result.entityCounts.totalEntities} nesne • Native",
+              summary = "${result.rawHeaderCode} • ${result.entityCounts.totalEntities} nesne$partialTag$skipTag",
               isSample = false,
             )
             presentDocument(result.document)
@@ -524,6 +542,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   fun onTrimMemory() {
     activePdfEngine?.onTrimMemory()
+    app.renderCache.trim(keepNewest = true)
   }
 
   private suspend fun recordRecent(

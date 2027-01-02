@@ -30,11 +30,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.paftacad.cadcore.AciColors
-import com.paftacad.cadcore.CadDocument
 import com.paftacad.cadcore.CadEntity
 import com.paftacad.cadcore.CadUnit
 import com.paftacad.cadcore.PointD
 import com.paftacad.cadcore.RectD
+import com.paftacad.cadcore.RenderDocument
 import kotlin.math.floor
 import kotlin.math.log10
 import kotlin.math.pow
@@ -43,7 +43,7 @@ class CadViewportController {
   internal val camera = ViewportCamera()
   internal var glView: GLSurfaceView? = null
 
-  fun fitToDocument(doc: CadDocument?) {
+  fun fitToDocument(doc: RenderDocument?) {
     if (doc == null) return
     camera.fitToBounds(doc.bounds)
     requestRender()
@@ -58,7 +58,7 @@ class CadViewportController {
     requestRender()
   }
 
-  fun findSnapPoint(doc: CadDocument?, screenX: Float, screenY: Float, visibleLayers: Set<String>): PointD {
+  fun findSnapPoint(doc: RenderDocument?, screenX: Float, screenY: Float, visibleLayers: Set<String>): PointD {
     val rawWorld = camera.screenToWorld(screenX, screenY)
     if (doc == null) return rawWorld
     val snapRadiusWorld = 24.0 / camera.pixelsPerUnit.coerceAtLeast(1e-6)
@@ -96,7 +96,7 @@ class CadViewportController {
 
 @Composable
 fun CadGlViewport(
-  document: CadDocument,
+  document: RenderDocument,
   visibleLayers: Set<String>,
   darkBackground: Boolean,
   showGrid: Boolean,

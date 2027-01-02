@@ -4,8 +4,9 @@ import android.graphics.Color
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import com.paftacad.cadcore.AciColors
-import com.paftacad.cadcore.CadDocument
+import com.paftacad.cadcore.BulgeMath
 import com.paftacad.cadcore.CadEntity
+import com.paftacad.cadcore.RenderDocument
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -35,7 +36,7 @@ class CadGlRenderer(
   private var colorHandle: Int = 0
   private var scaleHandle: Int = 0
 
-  @Volatile var document: CadDocument? = null
+  @Volatile var document: RenderDocument? = null
   @Volatile var visibleLayers: Set<String> = emptySet()
   @Volatile var darkBackground: Boolean = true
   @Volatile var showGrid: Boolean = true
@@ -231,25 +232,45 @@ class CadGlRenderer(
           is CadEntity.Polyline -> {
             val pts = entity.points
             val count = pts.size
-            for (pIdx in 0 until count - 1) {
-              val a = pts[pIdx]
-              val b = pts[pIdx + 1]
-              builder.addSegment(
-                (a.x - cx).toFloat(),
-                (a.y - cy).toFloat(),
-                (b.x - cx).toFloat(),
-                (b.y - cy).toFloat(),
-              )
+            val bulges = entity.bulges
+            val segCount = if (entity.closed && count > 2) count else count - 1
+            val bulgeSegs = when (lod) {
+              LodLevel.OVERVIEW -> 6
+              LodLevel.MEDIUM -> 12
+              LodLevel.DETAIL -> 20
             }
-            if (entity.closed && count > 2) {
-              val a = pts[count - 1]
-              val b = pts[0]
-              builder.addSegment(
-                (a.x - cx).toFloat(),
-                (a.y - cy).toFloat(),
-                (b.x - cx).toFloat(),
-                (b.y - cy).toFloat(),
-              )
+            val wbMinX = worldBounds.minX
+            val wbMaxX = worldBounds.maxX
+            val wbMinY = worldBounds.minY
+            val wbMaxY = worldBounds.maxY
+            for (pIdx in 0 until segCount) {
+              val a = pts[pIdx]
+              val b = pts[(pIdx + 1) % count]
+              val bulge = if (bulges.isNotEmpty()) bulges.getOrElse(pIdx) { 0.0 } else 0.0
+              if (kotlin.math.abs(bulge) < 1e-6) {
+                if ((a.x < wbMinX && b.x < wbMinX) ||
+                  (a.x > wbMaxX && b.x > wbMaxX) ||
+                  (a.y < wbMinY && b.y < wbMinY) ||
+                  (a.y > wbMaxY && b.y > wbMaxY)
+                ) {
+                  continue
+                }
+                builder.addSegment(
+                  (a.x - cx).toFloat(),
+                  (a.y - cy).toFloat(),
+                  (b.x - cx).toFloat(),
+                  (b.y - cy).toFloat(),
+                )
+              } else {
+                BulgeMath.tessellateSegment(a, b, bulge, bulgeSegs) { sx1, sy1, sx2, sy2 ->
+                  builder.addSegment(
+                    (sx1 - cx).toFloat(),
+                    (sy1 - cy).toFloat(),
+                    (sx2 - cx).toFloat(),
+                    (sy2 - cy).toFloat(),
+                  )
+                }
+              }
             }
           }
           is CadEntity.Circle -> {
@@ -297,14 +318,29 @@ class CadGlRenderer(
             builder.addSegment(px, py - half, px, py + half)
           }
           is CadEntity.Insert -> {
-            val r = (7.0 / ppu).toFloat()
+            // Transformed block anchor diamond + orientation axes using Insert scale ratio & rotation
+            val sxRatio = entity.scaleX.coerceIn(-3.0, 3.0).let { if (kotlin.math.abs(it) < 0.25) 0.25 else it }
+            val syRatio = entity.scaleY.coerceIn(-3.0, 3.0).let { if (kotlin.math.abs(it) < 0.25) 0.25 else it }
+            val base = 7.0 / ppu
+            val rad = Math.toRadians(entity.rotationDeg)
+            val cosR = cos(rad)
+            val sinR = sin(rad)
+            val axX = base * sxRatio * cosR
+            val axY = base * sxRatio * sinR
+            val ayX = -base * syRatio * sinR
+            val ayY = base * syRatio * cosR
             val px = (entity.position.x - cx).toFloat()
             val py = (entity.position.y - cy).toFloat()
-            // Diamond anchor marker for block insertion point
-            builder.addSegment(px, py + r, px + r, py)
-            builder.addSegment(px + r, py, px, py - r)
-            builder.addSegment(px, py - r, px - r, py)
-            builder.addSegment(px - r, py, px, py + r)
+            val rx = (px + axX).toFloat(); val ry = (py + axY).toFloat()
+            val lx = (px - axX).toFloat(); val ly = (py - axY).toFloat()
+            val tx = (px + ayX).toFloat(); val ty = (py + ayY).toFloat()
+            val bx = (px - ayX).toFloat(); val by = (py - ayY).toFloat()
+            builder.addSegment(tx, ty, rx, ry)
+            builder.addSegment(rx, ry, bx, by)
+            builder.addSegment(bx, by, lx, ly)
+            builder.addSegment(lx, ly, tx, ty)
+            builder.addSegment(px, py, rx, ry)
+            builder.addSegment(px, py, tx, ty)
           }
           is CadEntity.Text -> Unit
         }

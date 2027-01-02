@@ -236,7 +236,7 @@ fun DwgWarningScreen(
         }
       }
 
-      // Primary actions preserved
+      // Primary action: pick another DWG / DXF drawing
       Button(
         onClick = onOpenConvertedDxfOrPdf,
         modifier = Modifier
@@ -248,22 +248,7 @@ fun DwgWarningScreen(
       ) {
         Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(20.dp))
         Spacer(Modifier.width(10.dp))
-        Text("Dönüştürülmüş DXF / PDF ile Aç", style = MaterialTheme.typography.labelLarge)
-      }
-
-      if (sourceUri.isNotBlank()) {
-        OutlinedButton(
-          onClick = { onShareToExternalConverter(sourceUri, fileName) },
-          modifier = Modifier
-            .fillMaxWidth()
-            .height(48.dp)
-            .testTag("share_dwg_external_button"),
-          shape = RoundedCornerShape(14.dp),
-        ) {
-          Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(Modifier.width(8.dp))
-          Text("Harici Dönüştürücüye Gönder")
-        }
+        Text("Başka DWG / DXF Dosyası Aç", style = MaterialTheme.typography.labelLarge)
       }
 
       // Recommendations Card
@@ -285,7 +270,7 @@ fun DwgWarningScreen(
             )
             Spacer(Modifier.width(8.dp))
             Text(
-              text = "Önerilen Dönüşüm Akışı",
+              text = "Uyumluluk Notları",
               style = MaterialTheme.typography.titleSmall,
               color = colors.onSurface,
             )

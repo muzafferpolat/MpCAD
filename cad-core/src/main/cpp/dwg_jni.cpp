@@ -108,25 +108,29 @@ const char* ResolveBlockName(const Dwg_Entity_INSERT* ins) {
 }
 #endif
 
+bool IsExperimentalVersion(const char* magic) {
+  return magic && std::strncmp(magic, "AC1021", 6) == 0;
+}
+
 ErrorCode ValidateMagicHeader(const char* magic, size_t len) {
   if (len < 6 || std::strncmp(magic, "AC10", 4) != 0) {
     return ErrorCode::CorruptHeader;
   }
-  // Explicitly guard AC1021 (AutoCAD 2007-2009) and legacy versions < AC1015
-  // because their binary encodings require extra compatibility handling.
-  if (std::strncmp(magic, "AC1021", 6) == 0 ||
-      std::strncmp(magic, "AC1009", 6) == 0 ||
+  // Legacy pre-R2000 versions remain explicitly rejected; AC1021 is now accepted
+  // in experimental/partial load mode.
+  if (std::strncmp(magic, "AC1009", 6) == 0 ||
       std::strncmp(magic, "AC1012", 6) == 0 ||
       std::strncmp(magic, "AC1014", 6) == 0) {
     return ErrorCode::UnsupportedVersion;
   }
-  const bool isKnownModern =
+  const bool isSupported =
       std::strncmp(magic, "AC1015", 6) == 0 ||
       std::strncmp(magic, "AC1018", 6) == 0 ||
+      std::strncmp(magic, "AC1021", 6) == 0 ||
       std::strncmp(magic, "AC1024", 6) == 0 ||
       std::strncmp(magic, "AC1027", 6) == 0 ||
       std::strncmp(magic, "AC1032", 6) == 0;
-  return isKnownModern ? ErrorCode::Ok : ErrorCode::UnsupportedVersion;
+  return isSupported ? ErrorCode::Ok : ErrorCode::UnsupportedVersion;
 }
 
 ErrorCode ReadFileHeader(const char* path, char outMagic[7], int64_t& outFileSize) {
@@ -153,10 +157,12 @@ struct SinkMethods {
   jmethodID onLayer = nullptr;
   jmethodID onLine = nullptr;
   jmethodID onPolyline = nullptr;
+  jmethodID onPolylineWithBulges = nullptr;
   jmethodID onArc = nullptr;
   jmethodID onCircle = nullptr;
   jmethodID onText = nullptr;
   jmethodID onInsert = nullptr;
+  jmethodID onSummary = nullptr;
 
   bool Resolve(JNIEnv* env, jobject sink) {
     cls = env->GetObjectClass(sink);
@@ -168,14 +174,28 @@ struct SinkMethods {
     onCircle = env->GetMethodID(cls, "onCircle", "(Ljava/lang/String;IDDD)V");
     onText = env->GetMethodID(cls, "onText", "(Ljava/lang/String;IDDDDLjava/lang/String;)V");
     onInsert = env->GetMethodID(cls, "onInsert", "(Ljava/lang/String;ILjava/lang/String;DDDDD)V");
-    return onLayer && onLine && onPolyline && onArc && onCircle && onText && onInsert;
+    if (!(onLayer && onLine && onPolyline && onArc && onCircle && onText && onInsert)) {
+      return false;
+    }
+
+    onPolylineWithBulges = env->GetMethodID(cls, "onPolylineWithBulges", "(Ljava/lang/String;I[D[DZ)V");
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      onPolylineWithBulges = nullptr;
+    }
+    onSummary = env->GetMethodID(cls, "onSummary", "(IIZ)V");
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      onSummary = nullptr;
+    }
+    return true;
   }
 };
 
 /**
  * Isolated LibreDWG C API wrapper. All GPL-3.0 `dwg_*` calls stay strictly inside this function.
- * Streams only essential layers & geometry (LINE, LWPOLYLINE, ARC, CIRCLE, TEXT, MTEXT, INSERT)
- * to keep memory usage bounded on large (up to 120 MB) structural drawings.
+ * Streams only essential layers & geometry (LINE, LWPOLYLINE+bulge, ARC, CIRCLE, TEXT, MTEXT, INSERT)
+ * while counting unsupported/proxy entities without stopping the drawing load.
  */
 ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes, jobject sinkObj) {
   const int64_t effectiveMaxBytes = maxBytes > 0 ? maxBytes : kDefaultMaxFileSizeBytes;
@@ -196,6 +216,7 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
     LOGW("Unsupported or corrupt DWG version: %s", magic);
     return versionStatus;
   }
+  const bool isExperimental = IsExperimentalVersion(magic);
 
 #if defined(HAVE_LIBREDWG) && HAVE_LIBREDWG
   SinkMethods methods;
@@ -205,14 +226,21 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
 
   Dwg_Data dwg{};
   int rc = dwg_read_file(filePath, &dwg);
-  if (rc >= DWG_ERR_CRITICAL) {
-    LOGE("dwg_read_file failed with critical code 0x%x for version %s", rc, magic);
+  const bool hadReadWarnings = (rc != 0);
+  if (rc >= DWG_ERR_CRITICAL && dwg.num_objects == 0) {
+    LOGE("dwg_read_file failed with critical code 0x%x and 0 objects for version %s", rc, magic);
     dwg_free(&dwg);
     return ErrorCode::ParseFailed;
+  }
+  if (isExperimental || hadReadWarnings) {
+    LOGW("DWG partial/experimental load active for %s (rc=0x%x, objects=%u)",
+         magic, rc, static_cast<unsigned>(dwg.num_objects));
   }
 
   jstring defaultLayerName = env->NewStringUTF("0");
   int32_t streamedEntities = 0;
+  int32_t unsupportedSkipped = 0;
+  int32_t proxySkipped = 0;
   bool hitMemoryOrJniError = false;
 
   for (BITCODE_BL i = 0; i < dwg.num_objects; ++i) {
@@ -237,13 +265,14 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
       continue;
     }
 
-    if (streamedEntities >= kMaxStreamedEntities) {
+    if (obj.supertype != DWG_SUPERTYPE_ENTITY || !obj.tio.entity) continue;
+
+    if (obj.fixedtype == DWG_TYPE_PROXY_ENTITY) {
+      ++proxySkipped;
       continue;
     }
 
-    if (obj.supertype != DWG_SUPERTYPE_ENTITY || !obj.tio.entity) continue;
-
-    // Filter strictly to required geometry types before allocating JNI strings.
+    // Filter strictly to required geometry types; count others without halting render.
     switch (obj.fixedtype) {
       case DWG_TYPE_LINE:
       case DWG_TYPE_LWPOLYLINE:
@@ -254,7 +283,13 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
       case DWG_TYPE_INSERT:
         break;
       default:
+        ++unsupportedSkipped;
         continue;
+    }
+
+    if (streamedEntities >= kMaxStreamedEntities) {
+      ++unsupportedSkipped;
+      continue;
     }
 
     const Dwg_Object_Entity* ent = obj.tio.entity;
@@ -286,7 +321,23 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
           if (arr) {
             env->SetDoubleArrayRegion(arr, 0, static_cast<jsize>(xy.size()), xy.data());
             jboolean closed = static_cast<jboolean>((pl->flag & 0x200) != 0);
-            env->CallVoidMethod(sinkObj, methods.onPolyline, layerName, aciColor, arr, closed);
+            if (methods.onPolylineWithBulges && pl->bulges && pl->num_bulges > 0) {
+              std::vector<jdouble> bulgeVec;
+              bulgeVec.reserve(static_cast<size_t>(pl->num_bulges));
+              for (BITCODE_BL b = 0; b < pl->num_bulges; ++b) {
+                bulgeVec.push_back(pl->bulges[b]);
+              }
+              jdoubleArray bulgeArr = env->NewDoubleArray(static_cast<jsize>(bulgeVec.size()));
+              if (bulgeArr) {
+                env->SetDoubleArrayRegion(bulgeArr, 0, static_cast<jsize>(bulgeVec.size()), bulgeVec.data());
+                env->CallVoidMethod(sinkObj, methods.onPolylineWithBulges, layerName, aciColor, arr, bulgeArr, closed);
+                env->DeleteLocalRef(bulgeArr);
+              } else {
+                env->CallVoidMethod(sinkObj, methods.onPolyline, layerName, aciColor, arr, closed);
+              }
+            } else {
+              env->CallVoidMethod(sinkObj, methods.onPolyline, layerName, aciColor, arr, closed);
+            }
             env->DeleteLocalRef(arr);
             ++streamedEntities;
           }
@@ -365,6 +416,17 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
     }
   }
 
+  if (methods.onSummary && !hitMemoryOrJniError) {
+    const jboolean partialFlag = static_cast<jboolean>(isExperimental || hadReadWarnings);
+    env->CallVoidMethod(sinkObj, methods.onSummary,
+                        static_cast<jint>(unsupportedSkipped),
+                        static_cast<jint>(proxySkipped),
+                        partialFlag);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+    }
+  }
+
   if (defaultLayerName) {
     env->DeleteLocalRef(defaultLayerName);
   }
@@ -374,6 +436,7 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
 #else
   (void)env;
   (void)sinkObj;
+  (void)isExperimental;
   LOGI("LibreDWG backend disabled at build time; returning NativeLibraryDisabled for %s", magic);
   return ErrorCode::NativeLibraryDisabled;
 #endif

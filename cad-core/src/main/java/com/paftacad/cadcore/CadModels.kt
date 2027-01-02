@@ -154,9 +154,10 @@ sealed class CadEntity {
     override val colorIndex: Int,
     val points: List<PointD>,
     val closed: Boolean = false,
+    val bulges: List<Double> = emptyList(),
     override val isFineDetail: Boolean = false,
   ) : CadEntity() {
-    override val bounds: RectD = RectD.fromPoints(points)
+    override val bounds: RectD = BulgeMath.computeBounds(points, bulges, closed)
   }
 
   data class Circle(
@@ -201,6 +202,7 @@ sealed class CadEntity {
     val height: Double,
     val text: String,
     val rotationDeg: Double = 0.0,
+    val isMText: Boolean = false,
     override val isFineDetail: Boolean = true,
   ) : CadEntity() {
     override val bounds: RectD = run {
@@ -251,12 +253,28 @@ sealed class CadEntity {
     val rotationDeg: Double = 0.0,
     override val isFineDetail: Boolean = false,
   ) : CadEntity() {
-    override val bounds: RectD = RectD(
-      minX = position.x - 10.0,
-      minY = position.y - 10.0,
-      maxX = position.x + 10.0,
-      maxY = position.y + 10.0,
-    )
+    override val bounds: RectD = run {
+      val extent = max(max(abs(scaleX), abs(scaleY)) * 12.0, 10.0)
+      RectD(
+        minX = position.x - extent,
+        minY = position.y - extent,
+        maxX = position.x + extent,
+        maxY = position.y + extent,
+      )
+    }
+
+    /** Transforms a block-local point using scale, rotation, and insertion translation. */
+    fun transformPoint(localX: Double, localY: Double): PointD {
+      val rad = Math.toRadians(rotationDeg)
+      val c = kotlin.math.cos(rad)
+      val s = kotlin.math.sin(rad)
+      val sx = localX * scaleX
+      val sy = localY * scaleY
+      return PointD(
+        x = position.x + sx * c - sy * s,
+        y = position.y + sx * s + sy * c,
+      )
+    }
   }
 }
 
@@ -277,25 +295,16 @@ data class CadMetadata(
   val widthMeters: Double = 0.0,
   val heightMeters: Double = 0.0,
   val isTruncated: Boolean = false,
+  val isExperimentalPartialLoad: Boolean = false,
+  val unsupportedEntityCount: Int = 0,
+  val proxyEntityCount: Int = 0,
+  val loadedFromCache: Boolean = false,
   val warnings: List<String> = emptyList(),
   val quadtreeStats: QuadtreeStats = QuadtreeStats(0, 0, 0),
 )
 
-data class CadDocument(
-  val name: String,
-  val sourceUri: String,
-  val format: CadFormat,
-  val bounds: RectD,
-  val layers: Map<String, CadLayer>,
-  val entities: List<CadEntity>,
-  val spatialIndex: SpatialIndex,
-  val metadata: CadMetadata,
-) {
-  fun resolveAciColor(entity: CadEntity): Int {
-    return if (entity.colorIndex == 256 || entity.colorIndex == 0) {
-      layers[entity.layer]?.aciColor ?: 7
-    } else {
-      entity.colorIndex
-    }
-  }
-}
+/**
+ * Compatibility alias pointing directly to the unified [RenderDocument] model so zero copies
+ * occur between `:cad-core`, `:renderer-gl`, and legacy backup modules.
+ */
+typealias CadDocument = RenderDocument
