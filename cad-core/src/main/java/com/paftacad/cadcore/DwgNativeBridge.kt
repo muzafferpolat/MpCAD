@@ -45,6 +45,16 @@ interface DwgGeometrySink {
   ) = onTextEx(layer, aciColor, x, y, height, rotationDeg, value, isMText)
   fun onInsert(layer: String, aciColor: Int, blockName: String, x: Double, y: Double, scaleX: Double, scaleY: Double, rotationDeg: Double)
   fun onHatchSegment(layer: String, aciColor: Int, x1: Double, y1: Double, x2: Double, y2: Double) = Unit
+  fun onHatchBoundary(
+    layer: String,
+    aciColor: Int,
+    coordsXY: DoubleArray,
+    isSolidFill: Boolean,
+    patternName: String,
+    patternAngleDeg: Double,
+    patternScale: Double,
+    isDouble: Boolean,
+  ) = Unit
   fun onSolid(layer: String, aciColor: Int, coordsXY: DoubleArray) = Unit
   fun onHeaderInfo(
     insUnitsCode: Int,
@@ -77,7 +87,7 @@ class CadDocumentSinkBuilder(
   private val sourceUri: String,
   private val fileSizeBytes: Long,
   private val maxEntities: Int = 250_000,
-  private val maxHatchEntities: Int = 80_000,
+  private val maxHatchEntities: Int = 120_000,
 ) : DwgGeometrySink {
 
   private val layers = linkedMapOf<String, CadLayer>("0" to CadLayer("0", aciColor = 7, isVisible = true))
@@ -336,6 +346,73 @@ class CadDocumentSinkBuilder(
     }
   }
 
+  override fun onHatchBoundary(
+    layer: String,
+    aciColor: Int,
+    coordsXY: DoubleArray,
+    isSolidFill: Boolean,
+    patternName: String,
+    patternAngleDeg: Double,
+    patternScale: Double,
+    isDouble: Boolean,
+  ) {
+    if (coordsXY.size < 6) {
+      hatchSkipped++
+      return
+    }
+    val pts = ArrayList<PointD>(coordsXY.size / 2)
+    val ext = headerExtents
+    val maxSegLen = if (ext != null) maxOf(ext.width, ext.height) * 4.0 else 0.0
+    var i = 0
+    while (i + 1 < coordsXY.size) {
+      val px = coordsXY[i]
+      val py = coordsXY[i + 1]
+      if (!isReasonableCoord(px) || !isReasonableCoord(py)) {
+        hatchSkipped++
+        return
+      }
+      if (pts.isNotEmpty() && maxSegLen > 1.0) {
+        val prev = pts[pts.size - 1]
+        val dx = px - prev.x
+        val dy = py - prev.y
+        if (dx * dx + dy * dy > maxSegLen * maxSegLen) {
+          hatchSkipped++
+          return
+        }
+      }
+      pts.add(PointD(px, py))
+      i += 2
+    }
+    if (pts.size < 3) {
+      hatchSkipped++
+      return
+    }
+    val cleanLayer = CadTextNormalizer.normalizeLayerName(layer)
+    val cleanPattern = CadTextNormalizer.normalizeLayerName(
+      patternName.ifBlank { if (isSolidFill) "SOLID" else "ANSI31" },
+    )
+    val effectiveSolid = isSolidFill || cleanPattern.equals("SOLID", ignoreCase = true)
+    val safeAngle = if (patternAngleDeg.isFinite()) patternAngleDeg else 45.0
+    val safeScale = if (patternScale.isFinite() && patternScale > 0.01) patternScale.coerceIn(0.05, 500.0) else 1.0
+    val fillEntity = CadEntity.HatchFill(
+      id = nextId++,
+      layer = cleanLayer,
+      colorIndex = aciColor,
+      loop = pts,
+      patternName = cleanPattern,
+      isSolidFill = effectiveSolid,
+      fillStyle = resolveHatchFillStyle(cleanPattern, effectiveSolid, isDouble),
+      patternAngleDeg = safeAngle,
+      patternScale = safeScale,
+      isDoubleHatch = isDouble,
+    )
+    if (addHatchEntity(fillEntity)) {
+      if (effectiveSolid) solids++ else hatches++
+    } else {
+      hatchSkipped++
+    }
+  }
+
   override fun onSolid(layer: String, aciColor: Int, coordsXY: DoubleArray) {
     if (coordsXY.size < 6) return
     val pts = ArrayList<PointD>(coordsXY.size / 2)
@@ -350,8 +427,21 @@ class CadDocumentSinkBuilder(
       pts.add(PointD(px, py))
       i += 2
     }
+    if (pts.size < 3) return
     val cleanLayer = CadTextNormalizer.normalizeLayerName(layer)
-    if (addHatchEntity(CadEntity.Polyline(nextId++, cleanLayer, aciColor, pts, closed = true, isFineDetail = true))) {
+    val fillEntity = CadEntity.HatchFill(
+      id = nextId++,
+      layer = cleanLayer,
+      colorIndex = aciColor,
+      loop = pts,
+      patternName = "SOLID",
+      isSolidFill = true,
+      fillStyle = HatchFillStyle.SOLID,
+      patternAngleDeg = 0.0,
+      patternScale = 1.0,
+      isDoubleHatch = false,
+    )
+    if (addHatchEntity(fillEntity)) {
       solids++
     } else {
       hatchSkipped++

@@ -125,6 +125,37 @@ enum class CadUnit(val code: Int, val symbol: String, val metersPerUnit: Double)
   }
 }
 
+enum class HatchFillStyle {
+  SOLID,
+  PARALLEL,
+  CROSS,
+}
+
+fun resolveHatchFillStyle(
+  patternName: String,
+  isSolidFill: Boolean,
+  isDouble: Boolean,
+): HatchFillStyle {
+  val upper = patternName.trim().uppercase()
+  if (isSolidFill || upper == "SOLID") return HatchFillStyle.SOLID
+  if (isDouble) return HatchFillStyle.CROSS
+  val isCrossPattern =
+    upper.contains("CROSS") ||
+      upper.contains("NET") ||
+      upper.contains("ANSI37") ||
+      upper.contains("ANSI38") ||
+      upper.contains("GRID") ||
+      upper.contains("BRICK") ||
+      upper.contains("SQUARE") ||
+      upper.contains("CONC") ||
+      upper.contains("EARTH") ||
+      upper.contains("HONEY") ||
+      upper.contains("GRAVEL") ||
+      upper.contains("DOLMIT") ||
+      upper.contains("HEX")
+  return if (isCrossPattern) HatchFillStyle.CROSS else HatchFillStyle.PARALLEL
+}
+
 sealed class CadEntity {
   abstract val id: Int
   abstract val layer: String
@@ -243,6 +274,26 @@ sealed class CadEntity {
       maxX = max(start.x, end.x),
       maxY = max(start.y, end.y),
     )
+  }
+
+  /**
+   * Closed boundary loop for AutoCAD HATCH (solid or pattern) and SOLID/TRACE/3DFACE fills.
+   * Rendered as filled triangles and/or clipped parallel/cross pattern lines in `:renderer-gl`.
+   */
+  data class HatchFill(
+    override val id: Int,
+    override val layer: String,
+    override val colorIndex: Int,
+    val loop: List<PointD>,
+    val patternName: String = "SOLID",
+    val isSolidFill: Boolean = true,
+    val fillStyle: HatchFillStyle = resolveHatchFillStyle(patternName, isSolidFill, false),
+    val patternAngleDeg: Double = 45.0,
+    val patternScale: Double = 1.0,
+    val isDoubleHatch: Boolean = false,
+  ) : CadEntity() {
+    override val isFineDetail: Boolean = true
+    override val bounds: RectD = RectD.fromPoints(loop)
   }
 
   data class Point(

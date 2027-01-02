@@ -45,6 +45,7 @@ constexpr double kRadToDeg = 180.0 / kPi;
 constexpr int64_t kDefaultMaxFileSizeBytes = 120LL * 1024LL * 1024LL;
 constexpr int32_t kMaxStreamedEntities = 250000;
 constexpr int32_t kMaxHatchSegments = 80000;
+constexpr int32_t kMaxHatchFillLoops = 40000;
 constexpr int32_t kMaxSolidEntities = 40000;
 constexpr int32_t kMaxInsertDepth = 8;
 constexpr int32_t kMaxSingleHatchPathSegs = 20000;
@@ -341,6 +342,7 @@ struct SinkMethods {
   jmethodID onTextStyled = nullptr;
   jmethodID onInsert = nullptr;
   jmethodID onHatchSegment = nullptr;
+  jmethodID onHatchBoundary = nullptr;
   jmethodID onSolid = nullptr;
   jmethodID onHeaderInfo = nullptr;
   jmethodID onDiagnosticSummary = nullptr;
@@ -374,6 +376,7 @@ struct SinkMethods {
     onTextEx = TryGetMethod(env, "onTextEx", "(Ljava/lang/String;IDDDDLjava/lang/String;Z)V");
     onTextStyled = TryGetMethod(env, "onTextStyled", "(Ljava/lang/String;IDDDDLjava/lang/String;ZDIIID)V");
     onHatchSegment = TryGetMethod(env, "onHatchSegment", "(Ljava/lang/String;IDDDD)V");
+    onHatchBoundary = TryGetMethod(env, "onHatchBoundary", "(Ljava/lang/String;I[DZLjava/lang/String;DDZ)V");
     onSolid = TryGetMethod(env, "onSolid", "(Ljava/lang/String;I[D)V");
     onHeaderInfo = TryGetMethod(env, "onHeaderInfo", "(IDDDDZ)V");
     onDiagnosticSummary = TryGetMethod(env, "onDiagnosticSummary", "(Ljava/lang/String;I)V");
@@ -387,6 +390,8 @@ struct SinkMethods {
 
 struct DiagnosticCounters {
   int32_t blockHeaders = 0;
+  int32_t blocksWithEntities = 0;
+  int32_t blocksEmpty = 0;
   int32_t insertsSeen = 0;
   int32_t blocksExpanded = 0;
   int32_t dimensionsSeen = 0;
@@ -399,28 +404,82 @@ struct DiagnosticCounters {
   int32_t attdefsSkipped = 0;
   int32_t splinesSkipped = 0;
   int32_t hatchesSeen = 0;
+  int32_t hatchSolidSeen = 0;
+  int32_t hatchPatternSeen = 0;
+  int32_t hatchGradientSeen = 0;
+  int32_t hatchEmptyPaths = 0;
+  int32_t hatchPolyPaths = 0;
+  int32_t hatchEdgePaths = 0;
+  int32_t hatchLoopsEmitted = 0;
+  int32_t hatchSolidLoopsEmitted = 0;
+  int32_t hatchCurveLine = 0;
+  int32_t hatchCurveArc = 0;
+  int32_t hatchCurveEllipse = 0;
+  int32_t hatchCurveSpline = 0;
+  int32_t hatchCurveUnknown = 0;
   int32_t solidsSeen = 0;
+  int32_t tracesSeen = 0;
+  int32_t faces3dSeen = 0;
   int32_t proxySkipped = 0;
+  int32_t quotaSkipped = 0;
   int32_t unsupportedSkipped = 0;
   int32_t hatchSegmentsEmitted = 0;
   int32_t solidEntitiesEmitted = 0;
   int32_t hatchSkipped = 0;
   int32_t streamedEntities = 0;
+  std::unordered_map<std::string, int32_t> otherTypeCounts;
+  std::unordered_map<std::string, int32_t> hatchPatternCounts;
+  std::vector<std::string> blockNameSamples;
+
+  static std::string FormatTopCounts(const std::unordered_map<std::string, int32_t>& map, size_t limit) {
+    if (map.empty()) return "-";
+    std::vector<std::pair<std::string, int32_t>> items(map.begin(), map.end());
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+      return a.second > b.second;
+    });
+    if (items.size() > limit) items.resize(limit);
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+      if (i > 0) out += ',';
+      char buf[96];
+      std::snprintf(buf, sizeof(buf), "%s:%d", items[i].first.c_str(), items[i].second);
+      out += buf;
+    }
+    return out;
+  }
 
   std::string FormatSummary() const {
-    char buf[256];
+    const std::string topOth = FormatTopCounts(otherTypeCounts, 3);
+    char buf[384];
     std::snprintf(
         buf,
         sizeof(buf),
-        "blk=%d exp=%d ins=%d dim=%d/%d ldr=%d pl2d=%d vtx=%d ell=%d spl=%d prx=%d htc=%d(atla:%d) sld=%d oth=%d",
-        blockHeaders, blocksExpanded, insertsSeen,
+        "blk=%d(dolu:%d) exp=%d ins=%d dim=%d/%d htc=%d(kat:%d,des:%d,grd:%d,bos:%d,loop:%d,atla:%d) sld=%d trc=%d qsk=%d prx=%d oth=%d[%s]",
+        blockHeaders, blocksWithEntities, blocksExpanded, insertsSeen,
         dimensionsExpanded, dimensionsSeen,
-        leadersSeen, polyline2dSeen, vertexSkipped,
-        ellipsesSeen, splinesSkipped, proxySkipped,
-        hatchesSeen, hatchSkipped, solidsSeen, unsupportedSkipped);
+        hatchesSeen, hatchSolidSeen, hatchPatternSeen, hatchGradientSeen,
+        hatchEmptyPaths, hatchLoopsEmitted, hatchSkipped,
+        solidEntitiesEmitted, tracesSeen + faces3dSeen, quotaSkipped,
+        proxySkipped, unsupportedSkipped, topOth.c_str());
     return std::string(buf);
   }
 };
+
+std::string GetObjectTypeLabel(const Dwg_Object* obj) {
+  if (!obj) return "NULL";
+  if (obj->dxfname && obj->dxfname[0] != '\0') return std::string(obj->dxfname);
+  if (obj->name && obj->name[0] != '\0') return std::string(obj->name);
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "TYPE_%d", static_cast<int>(obj->fixedtype));
+  return std::string(buf);
+}
+
+std::string ToUpperAscii(std::string s) {
+  for (char& ch : s) {
+    if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+  }
+  return s;
+}
 
 std::string ResolveLayerName(
     const Dwg_Data* dwg,
@@ -501,7 +560,7 @@ struct ParseContext {
                     const std::vector<jdouble>& bulges, jboolean closed) {
     if (xy.size() < 4) return;
     if (diag.streamedEntities >= kMaxStreamedEntities) {
-      ++diag.unsupportedSkipped;
+      ++diag.quotaSkipped;
       return;
     }
     jdoubleArray arr = env->NewDoubleArray(static_cast<jsize>(xy.size()));
@@ -535,7 +594,7 @@ struct ParseContext {
       jint attachment, double rectWidth) {
     if (!rawText || rawText[0] == '\0' || !IsReasonablePoint(pos.x, pos.y)) return;
     if (diag.streamedEntities >= kMaxStreamedEntities) {
-      ++diag.unsupportedSkipped;
+      ++diag.quotaSkipped;
       return;
     }
     jstring val = SafeNewJString(env, rawText);
@@ -582,6 +641,87 @@ struct ParseContext {
     env->CallVoidMethod(sinkObj, methods->onHatchSegment, layerName, color, a.x, a.y, b.x, b.y);
     ++diag.hatchSegmentsEmitted;
     return true;
+  }
+
+  bool EmitHatchBoundaryLoop(
+      jstring layerName, jint color, const std::vector<Vec3>& loopPts,
+      bool isSolidFill, const std::string& patternName,
+      double angleDeg, double scale, bool isDouble) {
+    if (loopPts.size() < 3) return false;
+    if (!methods->onHatchBoundary) return false;
+    if (diag.hatchLoopsEmitted >= kMaxHatchFillLoops) {
+      ++diag.hatchSkipped;
+      return false;
+    }
+    // Stride-downsample extremely dense boundary loops so GPU triangulation stays fast
+    const size_t maxVerts = 256;
+    const size_t step = (loopPts.size() > maxVerts) ? ((loopPts.size() + maxVerts - 1) / maxVerts) : 1;
+    std::vector<jdouble> coords;
+    coords.reserve((loopPts.size() / step + 1) * 2);
+    for (size_t i = 0; i < loopPts.size(); i += step) {
+      const Vec3& p = loopPts[i];
+      if (!IsReasonablePoint(p.x, p.y)) {
+        ++diag.hatchSkipped;
+        return false;
+      }
+      if (maxHatchSegLen > 1.0 && !coords.empty()) {
+        const double dx = p.x - coords[coords.size() - 2];
+        const double dy = p.y - coords[coords.size() - 1];
+        if (dx * dx + dy * dy > maxHatchSegLen * maxHatchSegLen) {
+          ++diag.hatchSkipped;
+          return false;
+        }
+      }
+      coords.push_back(p.x);
+      coords.push_back(p.y);
+    }
+    if (coords.size() < 6) {
+      ++diag.hatchSkipped;
+      return false;
+    }
+    jdoubleArray arr = env->NewDoubleArray(static_cast<jsize>(coords.size()));
+    if (!arr) return false;
+    env->SetDoubleArrayRegion(arr, 0, static_cast<jsize>(coords.size()), coords.data());
+    jstring jPat = SafeNewJString(env, patternName);
+    const double safeAngle = std::isfinite(angleDeg) ? angleDeg : 45.0;
+    const double safeScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
+    env->CallVoidMethod(sinkObj, methods->onHatchBoundary, layerName, color, arr,
+                        static_cast<jboolean>(isSolidFill), jPat, safeAngle, safeScale,
+                        static_cast<jboolean>(isDouble));
+    env->DeleteLocalRef(jPat);
+    env->DeleteLocalRef(arr);
+    ++diag.hatchLoopsEmitted;
+    if (isSolidFill) {
+      ++diag.hatchSolidLoopsEmitted;
+      ++diag.solidEntitiesEmitted;
+    }
+    return true;
+  }
+
+  void EmitSolidQuad(jstring layerName, jint color, const Mat4& xform,
+                     const Vec3& p1, const Vec3& p2, const Vec3& p3, const Vec3& p4) {
+    if (!methods->onSolid || diag.solidEntitiesEmitted >= kMaxSolidEntities) {
+      ++diag.hatchSkipped;
+      return;
+    }
+    const Vec3 c1 = xform.TransformPoint(p1.x, p1.y, p1.z);
+    const Vec3 c2 = xform.TransformPoint(p2.x, p2.y, p2.z);
+    const Vec3 c3 = xform.TransformPoint(p3.x, p3.y, p3.z);
+    const Vec3 c4 = xform.TransformPoint(p4.x, p4.y, p4.z);
+    if (!IsReasonablePoint(c1.x, c1.y) || !IsReasonablePoint(c2.x, c2.y) ||
+        !IsReasonablePoint(c3.x, c3.y) || !IsReasonablePoint(c4.x, c4.y)) {
+      ++diag.hatchSkipped;
+      return;
+    }
+    // AutoCAD SOLID/TRACE order is bowtie (c1, c2, c4, c3)
+    const jdouble coords[8] = {c1.x, c1.y, c2.x, c2.y, c4.x, c4.y, c3.x, c3.y};
+    jdoubleArray arr = env->NewDoubleArray(8);
+    if (arr) {
+      env->SetDoubleArrayRegion(arr, 0, 8, coords);
+      env->CallVoidMethod(sinkObj, methods->onSolid, layerName, color, arr);
+      env->DeleteLocalRef(arr);
+      ++diag.solidEntitiesEmitted;
+    }
   }
 
   const Dwg_Object* ResolveBlockRef(const BITCODE_H ref) const {
@@ -784,41 +924,135 @@ struct ParseContext {
       case DWG_TYPE_HATCH: {
         ++diag.hatchesSeen;
         const Dwg_Entity_HATCH* hatch = ent->tio.HATCH;
-        if (!hatch || !methods->onHatchSegment) {
+        if (!hatch || (!methods->onHatchSegment && !methods->onHatchBoundary)) {
           ++diag.hatchSkipped;
           break;
         }
+        const std::string rawPat = (hatch->name && hatch->name[0] != '\0')
+                                       ? DecodeUtf8OrCp1254(hatch->name)
+                                       : (hatch->is_solid_fill ? "SOLID" : "ANSI31");
+        const std::string patUpper = ToUpperAscii(rawPat);
+        const bool isGradient = (hatch->is_gradient_fill != 0);
+        const bool isSolidFill = (hatch->is_solid_fill != 0) || isGradient || (patUpper == "SOLID");
+        const bool isDouble = (hatch->double_flag != 0);
+        const double patAngleDeg = std::isfinite(hatch->angle) ? (hatch->angle * kRadToDeg) : 45.0;
+        const double patScale = (std::isfinite(hatch->scale_spacing) && hatch->scale_spacing > 0.01)
+                                    ? hatch->scale_spacing
+                                    : 1.0;
+
+        if (isGradient) ++diag.hatchGradientSeen;
+        if (isSolidFill) ++diag.hatchSolidSeen;
+        else ++diag.hatchPatternSeen;
+        if (diag.hatchPatternCounts.size() < 64) {
+          ++diag.hatchPatternCounts[patUpper.empty() ? "(EMPTY)" : patUpper];
+        }
+
         if (!hatch->paths || hatch->num_paths == 0 || hatch->num_paths > 65536) {
+          ++diag.hatchEmptyPaths;
           break;
         }
+
+        // Compose hatch OCS extrusion matrix with parent INSERT transform
+        const Mat4 hatchOcs = Mat4::FromExtrusion(hatch->extrusion.x, hatch->extrusion.y, hatch->extrusion.z);
+        const Mat4 hatchXform = Mat4::Multiply(xform, hatchOcs);
+        const double elev = std::isfinite(hatch->elevation) ? hatch->elevation : 0.0;
+
+        auto appendUniquePt = [&](std::vector<Vec3>& loop, double x, double y) {
+          const Vec3 wp = hatchXform.TransformPoint(x, y, elev);
+          if (!IsReasonablePoint(wp.x, wp.y)) return;
+          if (!loop.empty()) {
+            const Vec3& last = loop.back();
+            if (std::abs(wp.x - last.x) < 1e-6 && std::abs(wp.y - last.y) < 1e-6) return;
+          }
+          loop.push_back(wp);
+        };
+
+        auto appendBulgeArc = [&](std::vector<Vec3>& loop, double x1, double y1,
+                                  double x2, double y2, double bulge) {
+          if (!std::isfinite(bulge) || std::abs(bulge) < 1e-5) {
+            appendUniquePt(loop, x1, y1);
+            return;
+          }
+          const double dx = x2 - x1;
+          const double dy = y2 - y1;
+          const double chord = std::hypot(dx, dy);
+          if (chord < 1e-7) {
+            appendUniquePt(loop, x1, y1);
+            return;
+          }
+          const double absB = std::abs(bulge);
+          const double radius = (chord * (1.0 + absB * absB)) / (4.0 * absB);
+          const double halfChord = chord * 0.5;
+          const double dist = std::sqrt(std::max(0.0, radius * radius - halfChord * halfChord));
+          const double sign = bulge > 0.0 ? 1.0 : -1.0;
+          const double nx = (-dy / chord) * sign;
+          const double ny = (dx / chord) * sign;
+          const double off = absB > 1.0 ? -dist : dist;
+          const double cx = (x1 + x2) * 0.5 + nx * off;
+          const double cy = (y1 + y2) * 0.5 + ny * off;
+          const double startAng = std::atan2(y1 - cy, x1 - cx);
+          const double sweep = 4.0 * std::atan(bulge);
+          const int steps = 6;
+          for (int st = 0; st < steps; ++st) {
+            const double ang = startAng + sweep * (static_cast<double>(st) / steps);
+            appendUniquePt(loop, cx + std::cos(ang) * radius, cy + std::sin(ang) * radius);
+          }
+        };
+
         bool quotaFull = false;
         for (BITCODE_BL p = 0; p < hatch->num_paths && !quotaFull; ++p) {
           const Dwg_HATCH_Path& path = hatch->paths[p];
           if (path.num_segs_or_paths > kMaxSingleHatchPathSegs) {
-            diag.hatchSkipped += 1;
+            ++diag.hatchSkipped;
             continue;
           }
+          std::vector<Vec3> loopPts;
           const bool isPolylinePath = (path.flag & 2) != 0;
           if (isPolylinePath && path.polyline_paths && path.num_segs_or_paths >= 2) {
+            ++diag.hatchPolyPaths;
             const BITCODE_BL count = path.num_segs_or_paths;
-            const BITCODE_BL segCount = (path.closed != 0 && count > 2) ? count : (count - 1);
-            for (BITCODE_BL s = 0; s < segCount && !quotaFull; ++s) {
+            loopPts.reserve(std::min<size_t>(count * 2, 512));
+            for (BITCODE_BL s = 0; s < count; ++s) {
               const auto& a = path.polyline_paths[s];
               const auto& b = path.polyline_paths[(s + 1) % count];
-              if (!EmitHatchSegTransformed(layerName, aciColor, xform, a.point.x, a.point.y, b.point.x, b.point.y)) {
-                quotaFull = true;
+              if (s + 1 < count || path.closed != 0) {
+                appendBulgeArc(loopPts, a.point.x, a.point.y, b.point.x, b.point.y, a.bulge);
+              } else {
+                appendUniquePt(loopPts, a.point.x, a.point.y);
+              }
+            }
+            // Strip duplicate closing vertex if identical to start
+            if (loopPts.size() > 3 &&
+                std::abs(loopPts.front().x - loopPts.back().x) < 1e-5 &&
+                std::abs(loopPts.front().y - loopPts.back().y) < 1e-5) {
+              loopPts.pop_back();
+            }
+            if (loopPts.size() >= 3 && methods->onHatchBoundary) {
+              if (!EmitHatchBoundaryLoop(layerName, aciColor, loopPts, isSolidFill,
+                                         rawPat, patAngleDeg, patScale, isDouble)) {
+                if (diag.hatchLoopsEmitted >= kMaxHatchFillLoops) quotaFull = true;
+              }
+            } else if (methods->onHatchSegment) {
+              const BITCODE_BL segCount = (path.closed != 0 && count > 2) ? count : (count - 1);
+              for (BITCODE_BL s = 0; s < segCount && !quotaFull; ++s) {
+                const auto& a = path.polyline_paths[s];
+                const auto& b = path.polyline_paths[(s + 1) % count];
+                if (!EmitHatchSegTransformed(layerName, aciColor, hatchXform, a.point.x, a.point.y, b.point.x, b.point.y)) {
+                  quotaFull = true;
+                }
               }
             }
           } else if (path.segs && path.num_segs_or_paths > 0) {
-            for (BITCODE_BL s = 0; s < path.num_segs_or_paths && !quotaFull; ++s) {
+            ++diag.hatchEdgePaths;
+            loopPts.reserve(std::min<size_t>(path.num_segs_or_paths * 3, 512));
+            for (BITCODE_BL s = 0; s < path.num_segs_or_paths; ++s) {
               const Dwg_HATCH_PathSeg& seg = path.segs[s];
               if (seg.curve_type == 1) {
-                if (!EmitHatchSegTransformed(layerName, aciColor, xform,
-                                             seg.first_endpoint.x, seg.first_endpoint.y,
-                                             seg.second_endpoint.x, seg.second_endpoint.y)) {
-                  quotaFull = true;
-                }
+                ++diag.hatchCurveLine;
+                appendUniquePt(loopPts, seg.first_endpoint.x, seg.first_endpoint.y);
+                appendUniquePt(loopPts, seg.second_endpoint.x, seg.second_endpoint.y);
               } else if (seg.curve_type == 2 && seg.radius > 0.0 && std::isfinite(seg.radius)) {
+                ++diag.hatchCurveArc;
                 double startRad = seg.start_angle;
                 double endRad = seg.end_angle;
                 if (!std::isfinite(startRad) || !std::isfinite(endRad)) continue;
@@ -828,17 +1062,66 @@ struct ParseContext {
                 if (seg.is_ccw == 0) sweep = -sweep;
                 const int steps = 8;
                 const double step = sweep / steps;
-                double px = seg.center.x + std::cos(startRad) * seg.radius;
-                double py = seg.center.y + std::sin(startRad) * seg.radius;
-                for (int st = 1; st <= steps && !quotaFull; ++st) {
+                for (int st = 0; st <= steps; ++st) {
                   const double ang = startRad + step * st;
-                  const double nx = seg.center.x + std::cos(ang) * seg.radius;
-                  const double ny = seg.center.y + std::sin(ang) * seg.radius;
-                  if (!EmitHatchSegTransformed(layerName, aciColor, xform, px, py, nx, ny)) {
+                  appendUniquePt(loopPts, seg.center.x + std::cos(ang) * seg.radius,
+                                 seg.center.y + std::sin(ang) * seg.radius);
+                }
+              } else if (seg.curve_type == 3 && seg.minor_major_ratio > 0.0 &&
+                         std::isfinite(seg.minor_major_ratio)) {
+                ++diag.hatchCurveEllipse;
+                const double mx = seg.endpoint.x;
+                const double my = seg.endpoint.y;
+                const double nx = -my * seg.minor_major_ratio;
+                const double ny = mx * seg.minor_major_ratio;
+                double startRad = std::isfinite(seg.start_angle) ? seg.start_angle : 0.0;
+                double endRad = std::isfinite(seg.end_angle) ? seg.end_angle : kTwoPi;
+                double sweep = (seg.is_ccw != 0) ? (endRad - startRad) : (startRad - endRad);
+                while (sweep <= 0.0) sweep += kTwoPi;
+                if (sweep > kTwoPi) sweep = kTwoPi;
+                if (seg.is_ccw == 0) sweep = -sweep;
+                const int steps = 8;
+                const double step = sweep / steps;
+                for (int st = 0; st <= steps; ++st) {
+                  const double t = startRad + step * st;
+                  appendUniquePt(loopPts,
+                                 seg.center.x + mx * std::cos(t) + nx * std::sin(t),
+                                 seg.center.y + my * std::cos(t) + ny * std::sin(t));
+                }
+              } else if (seg.curve_type == 4) {
+                ++diag.hatchCurveSpline;
+                if (seg.fitpts && seg.num_fitpts >= 2 && seg.num_fitpts < 512) {
+                  for (BITCODE_BL k = 0; k < seg.num_fitpts; ++k) {
+                    appendUniquePt(loopPts, seg.fitpts[k].x, seg.fitpts[k].y);
+                  }
+                } else if (seg.control_points && seg.num_control_points >= 2 && seg.num_control_points < 512) {
+                  for (BITCODE_BL k = 0; k < seg.num_control_points; ++k) {
+                    appendUniquePt(loopPts, seg.control_points[k].point.x, seg.control_points[k].point.y);
+                  }
+                }
+              } else {
+                ++diag.hatchCurveUnknown;
+              }
+            }
+            if (loopPts.size() > 3 &&
+                std::abs(loopPts.front().x - loopPts.back().x) < 1e-5 &&
+                std::abs(loopPts.front().y - loopPts.back().y) < 1e-5) {
+              loopPts.pop_back();
+            }
+            if (loopPts.size() >= 3 && methods->onHatchBoundary) {
+              if (!EmitHatchBoundaryLoop(layerName, aciColor, loopPts, isSolidFill,
+                                         rawPat, patAngleDeg, patScale, isDouble)) {
+                if (diag.hatchLoopsEmitted >= kMaxHatchFillLoops) quotaFull = true;
+              }
+            } else if (methods->onHatchSegment) {
+              for (BITCODE_BL s = 0; s < path.num_segs_or_paths && !quotaFull; ++s) {
+                const Dwg_HATCH_PathSeg& seg = path.segs[s];
+                if (seg.curve_type == 1) {
+                  if (!EmitHatchSegTransformed(layerName, aciColor, hatchXform,
+                                               seg.first_endpoint.x, seg.first_endpoint.y,
+                                               seg.second_endpoint.x, seg.second_endpoint.y)) {
                     quotaFull = true;
                   }
-                  px = nx;
-                  py = ny;
                 }
               }
             }
@@ -849,39 +1132,54 @@ struct ParseContext {
       case DWG_TYPE_SOLID: {
         ++diag.solidsSeen;
         const Dwg_Entity_SOLID* solid = ent->tio.SOLID;
-        if (!solid || !methods->onSolid || diag.solidEntitiesEmitted >= kMaxSolidEntities) {
-          ++diag.hatchSkipped;
-          break;
-        }
-        const Vec3 c1 = xform.TransformPoint(solid->corner1.x, solid->corner1.y, 0.0);
-        const Vec3 c2 = xform.TransformPoint(solid->corner2.x, solid->corner2.y, 0.0);
-        const Vec3 c3 = xform.TransformPoint(solid->corner3.x, solid->corner3.y, 0.0);
-        const Vec3 c4 = xform.TransformPoint(solid->corner4.x, solid->corner4.y, 0.0);
-        if (!IsReasonablePoint(c1.x, c1.y) || !IsReasonablePoint(c2.x, c2.y) ||
-            !IsReasonablePoint(c3.x, c3.y) || !IsReasonablePoint(c4.x, c4.y)) {
-          ++diag.hatchSkipped;
-          break;
-        }
-        const jdouble coords[8] = {c1.x, c1.y, c2.x, c2.y, c4.x, c4.y, c3.x, c3.y};
-        jdoubleArray arr = env->NewDoubleArray(8);
-        if (arr) {
-          env->SetDoubleArrayRegion(arr, 0, 8, coords);
-          env->CallVoidMethod(sinkObj, methods->onSolid, layerName, aciColor, arr);
-          env->DeleteLocalRef(arr);
-          ++diag.solidEntitiesEmitted;
-        }
+        if (!solid) { ++diag.hatchSkipped; break; }
+        const Mat4 sXform = Mat4::Multiply(xform, Mat4::FromExtrusion(solid->extrusion.x, solid->extrusion.y, solid->extrusion.z));
+        const double z = std::isfinite(solid->elevation) ? solid->elevation : 0.0;
+        EmitSolidQuad(layerName, aciColor, sXform,
+                      Vec3{solid->corner1.x, solid->corner1.y, z},
+                      Vec3{solid->corner2.x, solid->corner2.y, z},
+                      Vec3{solid->corner3.x, solid->corner3.y, z},
+                      Vec3{solid->corner4.x, solid->corner4.y, z});
+        break;
+      }
+      case DWG_TYPE_TRACE: {
+        ++diag.tracesSeen;
+        const Dwg_Entity_TRACE* trc = ent->tio.TRACE;
+        if (!trc) { ++diag.hatchSkipped; break; }
+        const Mat4 tXform = Mat4::Multiply(xform, Mat4::FromExtrusion(trc->extrusion.x, trc->extrusion.y, trc->extrusion.z));
+        const double z = std::isfinite(trc->elevation) ? trc->elevation : 0.0;
+        EmitSolidQuad(layerName, aciColor, tXform,
+                      Vec3{trc->corner1.x, trc->corner1.y, z},
+                      Vec3{trc->corner2.x, trc->corner2.y, z},
+                      Vec3{trc->corner3.x, trc->corner3.y, z},
+                      Vec3{trc->corner4.x, trc->corner4.y, z});
+        break;
+      }
+      case DWG_TYPE__3DFACE: {
+        ++diag.faces3dSeen;
+        const Dwg_Entity__3DFACE* f = ent->tio._3DFACE;
+        if (!f) { ++diag.hatchSkipped; break; }
+        EmitSolidQuad(layerName, aciColor, xform,
+                      Vec3{f->corner1.x, f->corner1.y, std::isfinite(f->corner1.z) ? f->corner1.z : 0.0},
+                      Vec3{f->corner2.x, f->corner2.y, std::isfinite(f->corner2.z) ? f->corner2.z : 0.0},
+                      Vec3{f->corner4.x, f->corner4.y, std::isfinite(f->corner4.z) ? f->corner4.z : 0.0},
+                      Vec3{f->corner3.x, f->corner3.y, std::isfinite(f->corner3.z) ? f->corner3.z : 0.0});
         break;
       }
       case DWG_TYPE_LINE: {
         const Dwg_Entity_LINE* line = ent->tio.LINE;
-        if (line && diag.streamedEntities < kMaxStreamedEntities) {
-          const Vec3 a = xform.TransformPoint(line->start.x, line->start.y,
-                                              std::isfinite(line->start.z) ? line->start.z : 0.0);
-          const Vec3 b = xform.TransformPoint(line->end.x, line->end.y,
-                                              std::isfinite(line->end.z) ? line->end.z : 0.0);
-          if (IsReasonablePoint(a.x, a.y) && IsReasonablePoint(b.x, b.y)) {
-            env->CallVoidMethod(sinkObj, methods->onLine, layerName, aciColor, a.x, a.y, b.x, b.y);
-            ++diag.streamedEntities;
+        if (line) {
+          if (diag.streamedEntities >= kMaxStreamedEntities) {
+            ++diag.quotaSkipped;
+          } else {
+            const Vec3 a = xform.TransformPoint(line->start.x, line->start.y,
+                                                std::isfinite(line->start.z) ? line->start.z : 0.0);
+            const Vec3 b = xform.TransformPoint(line->end.x, line->end.y,
+                                                std::isfinite(line->end.z) ? line->end.z : 0.0);
+            if (IsReasonablePoint(a.x, a.y) && IsReasonablePoint(b.x, b.y)) {
+              env->CallVoidMethod(sinkObj, methods->onLine, layerName, aciColor, a.x, a.y, b.x, b.y);
+              ++diag.streamedEntities;
+            }
           }
         }
         break;
@@ -1127,9 +1425,13 @@ struct ParseContext {
         }
         break;
       }
-      default:
+      default: {
         ++diag.unsupportedSkipped;
+        if (diag.otherTypeCounts.size() < 64) {
+          ++diag.otherTypeCounts[GetObjectTypeLabel(obj)];
+        }
         break;
+      }
     }
 
     ReleaseLayerString(layerName);
@@ -1278,6 +1580,9 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
       blockByHandle[h] = &obj;
       ++ctx.diag.blockHeaders;
       const char* bname = obj.tio.object->tio.BLOCK_HEADER->name;
+      if (ctx.diag.blockNameSamples.size() < 12 && bname && bname[0] != '\0') {
+        ctx.diag.blockNameSamples.push_back(DecodeUtf8OrCp1254(bname));
+      }
       if (modelSpaceHandle == 0 && bname && ::strcasecmp(bname, "*Model_Space") == 0) {
         modelSpaceHandle = h;
       }
@@ -1286,6 +1591,15 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
                                   ? static_cast<uint64_t>(obj.tio.entity->ownerhandle->absolute_ref)
                                   : 0;
       entitiesByOwner[ownerH].push_back(&obj);
+    }
+  }
+
+  for (const auto& kv : blockByHandle) {
+    auto eIt = entitiesByOwner.find(kv.first);
+    if (eIt != entitiesByOwner.end() && !eIt->second.empty()) {
+      ++ctx.diag.blocksWithEntities;
+    } else {
+      ++ctx.diag.blocksEmpty;
     }
   }
 
@@ -1332,9 +1646,22 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
   }
 
   const std::string diagSummary = ctx.diag.FormatSummary();
-  LOGW("DWG %s parsed: layers=%zu streamed=%d ext=[%.2f,%.2f..%.2f,%.2f] validExt=%d units=%d diag={%s}",
-       magic, emittedLayers.size(), ctx.diag.streamedEntities,
+  const std::string topOthLog = DiagnosticCounters::FormatTopCounts(ctx.diag.otherTypeCounts, 10);
+  const std::string topPatLog = DiagnosticCounters::FormatTopCounts(ctx.diag.hatchPatternCounts, 8);
+  std::string blkNames;
+  for (size_t i = 0; i < ctx.diag.blockNameSamples.size(); ++i) {
+    if (i > 0) blkNames += ',';
+    blkNames += ctx.diag.blockNameSamples[i];
+  }
+  LOGW("DWG %s parsed: objects=%u layers=%zu streamed=%d ext=[%.2f,%.2f..%.2f,%.2f] validExt=%d units=%d diag={%s}",
+       magic, dwg.num_objects, emittedLayers.size(), ctx.diag.streamedEntities,
        extMinX, extMinY, extMaxX, extMaxY, hasValidExtents ? 1 : 0, insUnits, diagSummary.c_str());
+  LOGW("DWG %s subtypes: othTop={%s} hatchPat={%s} hatchPaths(poly=%d,edge=%d,empty=%d) curves(line=%d,arc=%d,ell=%d,spl=%d,unk=%d) blocks(hdr=%d,nonEmpty=%d,empty=%d,names=[%s])",
+       magic, topOthLog.c_str(), topPatLog.c_str(),
+       ctx.diag.hatchPolyPaths, ctx.diag.hatchEdgePaths, ctx.diag.hatchEmptyPaths,
+       ctx.diag.hatchCurveLine, ctx.diag.hatchCurveArc, ctx.diag.hatchCurveEllipse,
+       ctx.diag.hatchCurveSpline, ctx.diag.hatchCurveUnknown,
+       ctx.diag.blockHeaders, ctx.diag.blocksWithEntities, ctx.diag.blocksEmpty, blkNames.c_str());
 
   if (!ctx.hitMemoryOrJniError) {
     if (methods.onDiagnosticSummary) {

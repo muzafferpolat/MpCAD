@@ -160,6 +160,29 @@ class VectorPdfExporter {
                 strokePaint,
               )
             }
+            is CadEntity.HatchFill -> {
+              val pts = entity.loop
+              if (pts.size >= 3) {
+                reusablePath.reset()
+                reusablePath.moveTo(toPageX(pts[0].x), toPageY(pts[0].y))
+                for (i in 1 until pts.size) {
+                  reusablePath.lineTo(toPageX(pts[i].x), toPageY(pts[i].y))
+                }
+                reusablePath.close()
+                val oldStyle = strokePaint.style
+                val oldAlpha = strokePaint.alpha
+                if (entity.isSolidFill) {
+                  strokePaint.style = Paint.Style.FILL
+                  strokePaint.alpha = 110
+                  canvas.drawPath(reusablePath, strokePaint)
+                }
+                strokePaint.style = Paint.Style.STROKE
+                strokePaint.alpha = 150
+                canvas.drawPath(reusablePath, strokePaint)
+                strokePaint.style = oldStyle
+                strokePaint.alpha = oldAlpha
+              }
+            }
             is CadEntity.Polyline -> {
               val pts = entity.points
               if (pts.size >= 2) {

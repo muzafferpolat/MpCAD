@@ -46,9 +46,12 @@ class CadGlRenderer(
   private val reusableHatchQuery = ArrayList<CadEntity>(2048)
   private val reusableVisibleTexts = ArrayList<CadEntity.Text>(256)
   private val colorBuckets = HashMap<Int, FloatArrayBuilder>(16)
+  private val fillBuckets = HashMap<Int, FloatArrayBuilder>(16)
+  private val hatchLineBuckets = HashMap<Int, FloatArrayBuilder>(16)
 
   private companion object {
-    const val MAX_HATCH_SEGMENTS_PER_FRAME = 12_000
+    const val MAX_HATCH_SEGMENTS_PER_FRAME = 14_000
+    const val MAX_FILL_TRIANGLES_PER_FRAME = 20_000
   }
 
   private var vertexBuffer: FloatBuffer = allocateFloatBuffer(64 * 1024)
@@ -70,6 +73,18 @@ class CadGlRenderer(
       data[size++] = y1
       data[size++] = x2
       data[size++] = y2
+    }
+
+    fun addTriangle(x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float) {
+      if (size + 6 > data.size) {
+        data = data.copyOf(data.size * 2)
+      }
+      data[size++] = x1
+      data[size++] = y1
+      data[size++] = x2
+      data[size++] = y2
+      data[size++] = x3
+      data[size++] = y3
     }
   }
 
@@ -180,6 +195,8 @@ class CadGlRenderer(
       }
 
       colorBuckets.forEach { (_, builder) -> builder.clear() }
+      fillBuckets.forEach { (_, builder) -> builder.clear() }
+      hatchLineBuckets.forEach { (_, builder) -> builder.clear() }
       val cx = snap.centerX
       val cy = snap.centerY
       val ppu = snap.pixelsPerUnit
@@ -347,39 +364,119 @@ class CadGlRenderer(
             builder.addSegment(px, py, rx, ry)
             builder.addSegment(px, py, tx, ty)
           }
+          is CadEntity.HatchFill -> {
+            val fillArgb = HatchFillGeometry.ensureContrastArgb(
+              argb,
+              darkBackground,
+              alpha = if (entity.isSolidFill) 115 else 42,
+            )
+            val fBuilder = obtainBucket(fillBuckets, fillArgb)
+            HatchFillGeometry.triangulatePolygon(entity.loop, cx, cy, 256) { x1, y1, x2, y2, x3, y3 ->
+              fBuilder.addTriangle(x1, y1, x2, y2, x3, y3)
+            }
+          }
           is CadEntity.Text -> Unit
         }
         visibleCount++
       }
 
-      // 2b. Separate quota-bounded HATCH/SOLID layer rendered only at LOD-2 (DETAIL) with bounds culling
+      // 2b. Separate quota-bounded HATCH/SOLID layer:
+      // - Solid & translucent pattern fills draw across ALL LOD levels so columns/walls stay filled
+      // - Clipped parallel/cross pattern scanlines draw at MEDIUM and DETAIL
+      // - Raw HatchLine/boundary segments draw at DETAIL
       val hatchIndex = doc.hatchSpatialIndex
-      if (lod == LodLevel.DETAIL && hatchIndex != null) {
+      if (hatchIndex != null) {
         hatchIndex.query(worldBounds, reusableHatchQuery)
         val wbMinX = worldBounds.minX
         val wbMaxX = worldBounds.maxX
         val wbMinY = worldBounds.minY
         val wbMaxY = worldBounds.maxY
         var hatchSegmentsDrawn = 0
+        var fillTrianglesDrawn = 0
+        val minFillSpanPx = if (lod == LodLevel.OVERVIEW) 2.5 else 1.5
+        val solidAlpha = when (lod) {
+          LodLevel.OVERVIEW -> 105
+          LodLevel.MEDIUM -> 115
+          LodLevel.DETAIL -> 125
+        }
+        val patternTintAlpha = if (darkBackground) {
+          if (lod == LodLevel.OVERVIEW) 48 else 40
+        } else {
+          if (lod == LodLevel.OVERVIEW) 34 else 28
+        }
+        val patternLineAlpha = if (lod == LodLevel.DETAIL) 185 else 165
 
         for (i in reusableHatchQuery.indices) {
-          if (hatchSegmentsDrawn >= MAX_HATCH_SEGMENTS_PER_FRAME) break
           val entity = reusableHatchQuery[i]
           if (layers.isNotEmpty() && entity.layer !in layers) continue
           val spanPx = entity.bounds.maxSpan() * ppu
-          if (spanPx < 1.5) continue
+          if (spanPx < minFillSpanPx) continue
 
           val baseArgb = AciColors.toArgb(doc.resolveAciColor(entity), darkBackground)
-          val hatchArgb = Color.argb(
-            155,
-            Color.red(baseArgb),
-            Color.green(baseArgb),
-            Color.blue(baseArgb),
-          )
-          val builder = obtainBucket(hatchArgb)
 
           when (entity) {
+            is CadEntity.HatchFill -> {
+              if (fillTrianglesDrawn < MAX_FILL_TRIANGLES_PER_FRAME) {
+                val fillAlpha = if (entity.isSolidFill) solidAlpha else patternTintAlpha
+                val fillArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, fillAlpha)
+                val fBuilder = obtainBucket(fillBuckets, fillArgb)
+                fillTrianglesDrawn += HatchFillGeometry.triangulatePolygon(
+                  entity.loop,
+                  cx,
+                  cy,
+                  (MAX_FILL_TRIANGLES_PER_FRAME - fillTrianglesDrawn).coerceAtMost(512),
+                ) { x1, y1, x2, y2, x3, y3 ->
+                  fBuilder.addTriangle(x1, y1, x2, y2, x3, y3)
+                }
+              }
+
+              // Draw crisp pattern scanlines (parallel/cross) at MEDIUM & DETAIL
+              if (!entity.isSolidFill && lod != LodLevel.OVERVIEW &&
+                hatchSegmentsDrawn < MAX_HATCH_SEGMENTS_PER_FRAME && spanPx >= 6.0
+              ) {
+                val patArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, patternLineAlpha)
+                val hBuilder = obtainBucket(hatchLineBuckets, patArgb)
+                hatchSegmentsDrawn += HatchFillGeometry.generatePatternLines(
+                  entity,
+                  ppu,
+                  cx,
+                  cy,
+                  (MAX_HATCH_SEGMENTS_PER_FRAME - hatchSegmentsDrawn).coerceAtMost(512),
+                ) { x1, y1, x2, y2 ->
+                  hBuilder.addSegment(x1, y1, x2, y2)
+                }
+              }
+
+              // Draw boundary outline at DETAIL for razor-sharp edges
+              if (lod == LodLevel.DETAIL && hatchSegmentsDrawn < MAX_HATCH_SEGMENTS_PER_FRAME) {
+                val outlineArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, 155)
+                val hBuilder = obtainBucket(hatchLineBuckets, outlineArgb)
+                val pts = entity.loop
+                val count = pts.size
+                for (pIdx in 0 until count) {
+                  if (hatchSegmentsDrawn >= MAX_HATCH_SEGMENTS_PER_FRAME) break
+                  val a = pts[pIdx]
+                  val b = pts[(pIdx + 1) % count]
+                  if ((a.x < wbMinX && b.x < wbMinX) ||
+                    (a.x > wbMaxX && b.x > wbMaxX) ||
+                    (a.y < wbMinY && b.y < wbMinY) ||
+                    (a.y > wbMaxY && b.y > wbMaxY)
+                  ) {
+                    continue
+                  }
+                  hBuilder.addSegment(
+                    (a.x - cx).toFloat(),
+                    (a.y - cy).toFloat(),
+                    (b.x - cx).toFloat(),
+                    (b.y - cy).toFloat(),
+                  )
+                  hatchSegmentsDrawn++
+                }
+              }
+              visibleCount++
+            }
             is CadEntity.HatchLine -> {
+              if (lod != LodLevel.DETAIL || hatchSegmentsDrawn >= MAX_HATCH_SEGMENTS_PER_FRAME) continue
               val s = entity.start
               val e = entity.end
               if ((s.x < wbMinX && e.x < wbMinX) ||
@@ -389,7 +486,9 @@ class CadGlRenderer(
               ) {
                 continue
               }
-              builder.addSegment(
+              val hatchArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, 165)
+              val hBuilder = obtainBucket(hatchLineBuckets, hatchArgb)
+              hBuilder.addSegment(
                 (s.x - cx).toFloat(),
                 (s.y - cy).toFloat(),
                 (e.x - cx).toFloat(),
@@ -399,6 +498,9 @@ class CadGlRenderer(
               visibleCount++
             }
             is CadEntity.Polyline -> {
+              if (lod != LodLevel.DETAIL || hatchSegmentsDrawn >= MAX_HATCH_SEGMENTS_PER_FRAME) continue
+              val hatchArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, 165)
+              val hBuilder = obtainBucket(hatchLineBuckets, hatchArgb)
               val pts = entity.points
               val count = pts.size
               val segCount = if (entity.closed && count > 2) count else count - 1
@@ -413,7 +515,7 @@ class CadGlRenderer(
                 ) {
                   continue
                 }
-                builder.addSegment(
+                hBuilder.addSegment(
                   (a.x - cx).toFloat(),
                   (a.y - cy).toFloat(),
                   (b.x - cx).toFloat(),
@@ -428,11 +530,23 @@ class CadGlRenderer(
         }
       }
 
-      GLES20.glLineWidth(if (lod == LodLevel.DETAIL) 2.2f else 1.6f)
+      // Draw order: 1) solid/pattern fills -> 2) pattern scanlines -> 3) crisp main geometry
+      fillBuckets.forEach { (color, builder) ->
+        if (builder.size > 0) {
+          drawBucketMode(builder, color, GLES20.GL_TRIANGLES, 1f)
+          drawCalls++
+        }
+      }
+      hatchLineBuckets.forEach { (color, builder) ->
+        if (builder.size > 0) {
+          drawBucketMode(builder, color, GLES20.GL_LINES, 1.25f)
+          drawCalls++
+        }
+      }
+      val mainWidth = if (lod == LodLevel.DETAIL) 2.2f else 1.6f
       colorBuckets.forEach { (color, builder) ->
         if (builder.size > 0) {
-          val lineWidth = if (Color.alpha(color) < 220) 1.2f else if (lod == LodLevel.DETAIL) 2.2f else 1.6f
-          drawBucket(builder, color, lineWidth)
+          drawBucketMode(builder, color, GLES20.GL_LINES, mainWidth)
           drawCalls++
         }
       }
@@ -507,7 +621,23 @@ class CadGlRenderer(
     return colorBuckets.getOrPut(argb) { FloatArrayBuilder(2048) }
   }
 
+  private fun obtainBucket(
+    map: HashMap<Int, FloatArrayBuilder>,
+    argb: Int,
+  ): FloatArrayBuilder {
+    return map.getOrPut(argb) { FloatArrayBuilder(2048) }
+  }
+
   private fun drawBucket(builder: FloatArrayBuilder, argb: Int, lineWidth: Float) {
+    drawBucketMode(builder, argb, GLES20.GL_LINES, lineWidth)
+  }
+
+  private fun drawBucketMode(
+    builder: FloatArrayBuilder,
+    argb: Int,
+    mode: Int,
+    lineWidth: Float,
+  ) {
     val floatCount = builder.size
     if (floatCount <= 0) return
 
@@ -518,7 +648,9 @@ class CadGlRenderer(
     vertexBuffer.put(builder.data, 0, floatCount)
     vertexBuffer.position(0)
 
-    GLES20.glLineWidth(lineWidth)
+    if (mode == GLES20.GL_LINES) {
+      GLES20.glLineWidth(lineWidth)
+    }
     GLES20.glUniform4f(
       colorHandle,
       Color.red(argb) / 255f,
@@ -527,7 +659,7 @@ class CadGlRenderer(
       Color.alpha(argb) / 255f,
     )
     GLES20.glVertexAttribPointer(posHandle, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
-    GLES20.glDrawArrays(GLES20.GL_LINES, 0, floatCount / 2)
+    GLES20.glDrawArrays(mode, 0, floatCount / 2)
   }
 
   private fun compileShader(type: Int, code: String): Int {
