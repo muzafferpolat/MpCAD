@@ -74,6 +74,12 @@ class StreamingDxfParser(
       var startAngle = 0.0; var endAngle = 360.0
       var textHeight = 120.0
       var textValue = ""
+      var textWidthFactor = 1.0
+      var textHorizAlign = 0
+      var textVertAlign = 0
+      var mtextAttachment = 1
+      var mtextRectWidth = 0.0
+      var hasTextAlignPt = false
       var rotationDeg = 0.0
       var blockName = ""
       var insertScaleX = 1.0
@@ -277,16 +283,24 @@ class StreamingDxfParser(
             val isMText = entityType == "MTEXT"
             val cleaned = CadTextNormalizer.normalize(textValue, isMText = isMText)
             if (cleaned.isNotBlank()) {
+              val useAlign = !isMText && (textHorizAlign != 0 || textVertAlign != 0) && hasTextAlignPt
+              val px = if (useAlign) x2 else x1
+              val py = if (useAlign) y2 else y1
               recordEntity(
                 CadEntity.Text(
                   id = entityIdCounter++,
                   layer = layerName,
                   colorIndex = colorIndex,
-                  position = PointD(x1, y1),
+                  position = PointD(px, py),
                   height = max(textHeight, 10.0),
                   text = cleaned,
                   rotationDeg = rotationDeg,
                   isMText = isMText,
+                  widthFactor = if (isMText) 1.0 else textWidthFactor.coerceIn(0.2, 4.0),
+                  horizAlign = if (isMText) 0 else textHorizAlign,
+                  vertAlign = if (isMText) 0 else textVertAlign,
+                  attachment = if (isMText) mtextAttachment else 7,
+                  rectWidth = if (isMText) mtextRectWidth else 0.0,
                   isFineDetail = true,
                 ),
               )
@@ -372,6 +386,8 @@ class StreamingDxfParser(
         hasCorner3 = false; hasCorner4 = false
         radius = 0.0; startAngle = 0.0; endAngle = 360.0
         textHeight = 120.0; textValue = ""; rotationDeg = 0.0
+        textWidthFactor = 1.0; textHorizAlign = 0; textVertAlign = 0
+        mtextAttachment = 1; mtextRectWidth = 0.0; hasTextAlignPt = false
         blockName = ""; insertScaleX = 1.0; insertScaleY = 1.0
         polyClosed = false; polyPoints = null; polyBulges = null
         pendingPolyX = null; pendingPolyBulge = 0.0
@@ -515,6 +531,7 @@ class StreamingDxfParser(
                   }
                 } else {
                   x2 = v
+                  if (entityType == "TEXT") hasTextAlignPt = true
                 }
               }
               21 -> {
@@ -527,6 +544,7 @@ class StreamingDxfParser(
                   }
                 } else {
                   y2 = v
+                  if (entityType == "TEXT") hasTextAlignPt = true
                 }
               }
               12 -> {
@@ -558,7 +576,11 @@ class StreamingDxfParser(
               }
               41 -> {
                 val v = value.toDoubleOrNull() ?: 1.0
-                if (entityType == "INSERT") insertScaleX = v
+                when (entityType) {
+                  "INSERT" -> insertScaleX = v
+                  "TEXT" -> textWidthFactor = v
+                  "MTEXT" -> mtextRectWidth = v
+                }
               }
               42 -> {
                 val v = value.toDoubleOrNull() ?: 0.0
@@ -585,6 +607,21 @@ class StreamingDxfParser(
                 val flag = value.toIntOrNull() ?: 0
                 if (entityType == "LWPOLYLINE" || entityType == "POLYLINE") {
                   polyClosed = (flag and 1) != 0
+                }
+              }
+              71 -> {
+                if (entityType == "MTEXT") {
+                  mtextAttachment = (value.toIntOrNull() ?: 1).coerceIn(1, 9)
+                }
+              }
+              72 -> {
+                if (entityType == "TEXT") {
+                  textHorizAlign = value.toIntOrNull() ?: 0
+                }
+              }
+              73 -> {
+                if (entityType == "TEXT") {
+                  textVertAlign = value.toIntOrNull() ?: 0
                 }
               }
               1, 3 -> {

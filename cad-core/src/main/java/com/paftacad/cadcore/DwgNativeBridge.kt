@@ -28,9 +28,33 @@ interface DwgGeometrySink {
     value: String,
     isMText: Boolean,
   ) = onText(layer, aciColor, x, y, height, rotationDeg, value)
+  fun onTextStyled(
+    layer: String,
+    aciColor: Int,
+    x: Double,
+    y: Double,
+    height: Double,
+    rotationDeg: Double,
+    value: String,
+    isMText: Boolean,
+    widthFactor: Double,
+    horizAlign: Int,
+    vertAlign: Int,
+    attachment: Int,
+    rectWidth: Double,
+  ) = onTextEx(layer, aciColor, x, y, height, rotationDeg, value, isMText)
   fun onInsert(layer: String, aciColor: Int, blockName: String, x: Double, y: Double, scaleX: Double, scaleY: Double, rotationDeg: Double)
   fun onHatchSegment(layer: String, aciColor: Int, x1: Double, y1: Double, x2: Double, y2: Double) = Unit
   fun onSolid(layer: String, aciColor: Int, coordsXY: DoubleArray) = Unit
+  fun onHeaderInfo(
+    insUnitsCode: Int,
+    extMinX: Double,
+    extMinY: Double,
+    extMaxX: Double,
+    extMaxY: Double,
+    hasValidExtents: Boolean,
+  ) = Unit
+  fun onDiagnosticSummary(summary: String, blocksExpanded: Int) = Unit
   fun onSummary(unsupportedSkipped: Int, proxySkipped: Int, isExperimentalPartial: Boolean) = Unit
   fun onExtendedSummary(
     unsupportedSkipped: Int,
@@ -45,8 +69,8 @@ interface DwgGeometrySink {
 /**
  * Safe Kotlin accumulator implementing [DwgGeometrySink] that builds a unified [RenderDocument]
  * + [Quadtree] compatible with `:renderer-gl`.
- * Keeps `HATCH` and `SOLID` fills in a separate quota-bounded list so they never starve primary
- * structural geometry or inflate unsupported/proxy skip counters.
+ * Keeps `HATCH` and `SOLID` fills in a separate quota-bounded list and computes outlier-safe
+ * bounds strictly from valid primary geometry cross-checked against DWG `EXTMIN`/`EXTMAX`.
  */
 class CadDocumentSinkBuilder(
   private val fileName: String,
@@ -60,7 +84,13 @@ class CadDocumentSinkBuilder(
   private val layerCounts = hashMapOf<String, Int>()
   private val entities = ArrayList<CadEntity>(1024)
   private val hatchEntities = ArrayList<CadEntity>(512)
-  private var globalBounds = RectD.EMPTY
+  private var primaryBounds = RectD.EMPTY
+  private var fallbackBounds = RectD.EMPTY
+  private var entityBounds = RectD.EMPTY
+  private var hatchBounds = RectD.EMPTY
+  private var headerExtents: RectD? = null
+  private var headerUnits: CadUnit = CadUnit.MILLIMETERS
+  private var hasHeaderUnits = false
   private var nextId = 1
   private var truncated = false
 
@@ -75,7 +105,38 @@ class CadDocumentSinkBuilder(
   var hatchSkipped = 0; private set
   var unsupportedSkipped = 0; private set
   var proxySkipped = 0; private set
+  var blocksExpanded = 0; private set
+  var diagnosticSummary = ""; private set
   var isExperimentalPartial = false; private set
+
+  override fun onHeaderInfo(
+    insUnitsCode: Int,
+    extMinX: Double,
+    extMinY: Double,
+    extMaxX: Double,
+    extMaxY: Double,
+    hasValidExtents: Boolean,
+  ) {
+    if (insUnitsCode > 0) {
+      headerUnits = CadUnit.fromDxfCode(insUnitsCode)
+      hasHeaderUnits = true
+    }
+    if (hasValidExtents &&
+      isReasonableCoord(extMinX) && isReasonableCoord(extMinY) &&
+      isReasonableCoord(extMaxX) && isReasonableCoord(extMaxY) &&
+      extMaxX > extMinX && extMaxY > extMinY
+    ) {
+      val rect = RectD(extMinX, extMinY, extMaxX, extMaxY)
+      if (rect.width < MAX_VALID_SPAN && rect.height < MAX_VALID_SPAN) {
+        headerExtents = rect
+      }
+    }
+  }
+
+  override fun onDiagnosticSummary(summary: String, blocksExpanded: Int) {
+    this.diagnosticSummary = summary
+    this.blocksExpanded = blocksExpanded.coerceAtLeast(0)
+  }
 
   override fun onLayer(name: String, aciColor: Int, isVisible: Boolean, isFrozen: Boolean) {
     val cleanName = CadTextNormalizer.normalizeLayerName(name)
@@ -88,6 +149,7 @@ class CadDocumentSinkBuilder(
   }
 
   override fun onLine(layer: String, aciColor: Int, x1: Double, y1: Double, x2: Double, y2: Double) {
+    if (!isReasonableCoord(x1) || !isReasonableCoord(y1) || !isReasonableCoord(x2) || !isReasonableCoord(y2)) return
     val cleanLayer = CadTextNormalizer.normalizeLayerName(layer)
     if (addEntity(CadEntity.Line(nextId++, cleanLayer, aciColor, PointD(x1, y1), PointD(x2, y2)))) {
       lines++
@@ -109,10 +171,15 @@ class CadDocumentSinkBuilder(
     val pts = ArrayList<PointD>(coordsXY.size / 2)
     var i = 0
     while (i + 1 < coordsXY.size) {
-      pts.add(PointD(coordsXY[i], coordsXY[i + 1]))
+      val px = coordsXY[i]
+      val py = coordsXY[i + 1]
+      if (isReasonableCoord(px) && isReasonableCoord(py)) {
+        pts.add(PointD(px, py))
+      }
       i += 2
     }
-    val bulgeList = if (bulges.any { kotlin.math.abs(it) > 1e-6 }) bulges.toList() else emptyList()
+    if (pts.size < 2) return
+    val bulgeList = if (bulges.any { it.isFinite() && kotlin.math.abs(it) > 1e-6 }) bulges.toList() else emptyList()
     val cleanLayer = CadTextNormalizer.normalizeLayerName(layer)
     if (addEntity(CadEntity.Polyline(nextId++, cleanLayer, aciColor, pts, closed, bulgeList))) {
       polylines++
@@ -128,7 +195,8 @@ class CadDocumentSinkBuilder(
     startAngleDeg: Double,
     endAngleDeg: Double,
   ) {
-    if (radius <= 0.0) return
+    if (radius <= 0.0 || !radius.isFinite() || radius > MAX_VALID_SPAN) return
+    if (!isReasonableCoord(cx) || !isReasonableCoord(cy)) return
     val cleanLayer = CadTextNormalizer.normalizeLayerName(layer)
     if (addEntity(CadEntity.Arc(nextId++, cleanLayer, aciColor, PointD(cx, cy), radius, startAngleDeg, endAngleDeg))) {
       arcs++
@@ -136,7 +204,8 @@ class CadDocumentSinkBuilder(
   }
 
   override fun onCircle(layer: String, aciColor: Int, cx: Double, cy: Double, radius: Double) {
-    if (radius <= 0.0) return
+    if (radius <= 0.0 || !radius.isFinite() || radius > MAX_VALID_SPAN) return
+    if (!isReasonableCoord(cx) || !isReasonableCoord(cy)) return
     val cleanLayer = CadTextNormalizer.normalizeLayerName(layer)
     if (addEntity(CadEntity.Circle(nextId++, cleanLayer, aciColor, PointD(cx, cy), radius))) {
       circles++
@@ -166,19 +235,59 @@ class CadDocumentSinkBuilder(
     value: String,
     isMText: Boolean,
   ) {
+    onTextStyled(
+      layer = layer,
+      aciColor = aciColor,
+      x = x,
+      y = y,
+      height = height,
+      rotationDeg = rotationDeg,
+      value = value,
+      isMText = isMText,
+      widthFactor = 1.0,
+      horizAlign = 0,
+      vertAlign = 0,
+      attachment = if (isMText) 1 else 7,
+      rectWidth = 0.0,
+    )
+  }
+
+  override fun onTextStyled(
+    layer: String,
+    aciColor: Int,
+    x: Double,
+    y: Double,
+    height: Double,
+    rotationDeg: Double,
+    value: String,
+    isMText: Boolean,
+    widthFactor: Double,
+    horizAlign: Int,
+    vertAlign: Int,
+    attachment: Int,
+    rectWidth: Double,
+  ) {
+    if (!isReasonableCoord(x) || !isReasonableCoord(y)) return
     val normalized = CadTextNormalizer.normalize(value, isMText = isMText)
     if (normalized.isBlank()) return
     val cleanLayer = CadTextNormalizer.normalizeLayerName(layer)
+    val safeHeight = if (height.isFinite() && height > 0.001) height else 10.0
+    val safeWidthFactor = if (widthFactor.isFinite() && widthFactor > 0.05) widthFactor.coerceIn(0.2, 4.0) else 1.0
     if (addEntity(
         CadEntity.Text(
           id = nextId++,
           layer = cleanLayer,
           colorIndex = aciColor,
           position = PointD(x, y),
-          height = height.coerceAtLeast(10.0),
+          height = safeHeight,
           text = normalized,
-          rotationDeg = rotationDeg,
+          rotationDeg = if (rotationDeg.isFinite()) rotationDeg else 0.0,
           isMText = isMText,
+          widthFactor = safeWidthFactor,
+          horizAlign = horizAlign,
+          vertAlign = vertAlign,
+          attachment = attachment,
+          rectWidth = if (rectWidth.isFinite() && rectWidth > 0.0) rectWidth else 0.0,
         ),
       )
     ) {
@@ -196,6 +305,7 @@ class CadDocumentSinkBuilder(
     scaleY: Double,
     rotationDeg: Double,
   ) {
+    if (!isReasonableCoord(x) || !isReasonableCoord(y)) return
     val cleanLayer = CadTextNormalizer.normalizeLayerName(layer)
     val cleanBlock = CadTextNormalizer.normalizeLayerName(blockName.ifBlank { "BLOCK" })
     if (addEntity(CadEntity.Insert(nextId++, cleanLayer, aciColor, cleanBlock, PointD(x, y), scaleX, scaleY, rotationDeg))) {
@@ -204,6 +314,20 @@ class CadDocumentSinkBuilder(
   }
 
   override fun onHatchSegment(layer: String, aciColor: Int, x1: Double, y1: Double, x2: Double, y2: Double) {
+    if (!isReasonableCoord(x1) || !isReasonableCoord(y1) || !isReasonableCoord(x2) || !isReasonableCoord(y2)) {
+      hatchSkipped++
+      return
+    }
+    val ext = headerExtents
+    if (ext != null) {
+      val maxSegLen = maxOf(ext.width, ext.height) * 4.0
+      val dx = x2 - x1
+      val dy = y2 - y1
+      if (dx * dx + dy * dy > maxSegLen * maxSegLen && maxSegLen > 1.0) {
+        hatchSkipped++
+        return
+      }
+    }
     val cleanLayer = CadTextNormalizer.normalizeLayerName(layer)
     if (addHatchEntity(CadEntity.HatchLine(nextId++, cleanLayer, aciColor, PointD(x1, y1), PointD(x2, y2)))) {
       hatches++
@@ -217,7 +341,13 @@ class CadDocumentSinkBuilder(
     val pts = ArrayList<PointD>(coordsXY.size / 2)
     var i = 0
     while (i + 1 < coordsXY.size) {
-      pts.add(PointD(coordsXY[i], coordsXY[i + 1]))
+      val px = coordsXY[i]
+      val py = coordsXY[i + 1]
+      if (!isReasonableCoord(px) || !isReasonableCoord(py)) {
+        hatchSkipped++
+        return
+      }
+      pts.add(PointD(px, py))
       i += 2
     }
     val cleanLayer = CadTextNormalizer.normalizeLayerName(layer)
@@ -256,7 +386,14 @@ class CadDocumentSinkBuilder(
       return false
     }
     entities.add(entity)
-    registerLayerAndBounds(entity)
+    registerLayerAndBounds(
+      entity = entity,
+      isPrimaryGeometry = entity is CadEntity.Line ||
+        entity is CadEntity.Polyline ||
+        entity is CadEntity.Arc ||
+        entity is CadEntity.Circle,
+      isHatchLayer = false,
+    )
     return true
   }
 
@@ -265,23 +402,53 @@ class CadDocumentSinkBuilder(
       return false
     }
     hatchEntities.add(entity)
-    registerLayerAndBounds(entity)
+    registerLayerAndBounds(entity = entity, isPrimaryGeometry = false, isHatchLayer = true)
     return true
   }
 
-  private fun registerLayerAndBounds(entity: CadEntity) {
+  private fun registerLayerAndBounds(entity: CadEntity, isPrimaryGeometry: Boolean, isHatchLayer: Boolean) {
     layerCounts[entity.layer] = (layerCounts[entity.layer] ?: 0) + 1
     if (entity.layer !in layers) {
       layers[entity.layer] = CadLayer(entity.layer, aciColor = 7, isVisible = true)
     }
-    if (!entity.bounds.isEmpty &&
-      entity.bounds.minX.isFinite() &&
-      entity.bounds.minY.isFinite() &&
-      entity.bounds.maxX.isFinite() &&
-      entity.bounds.maxY.isFinite()
+    val b = entity.bounds
+    if (!b.isEmpty &&
+      isReasonableCoord(b.minX) && isReasonableCoord(b.minY) &&
+      isReasonableCoord(b.maxX) && isReasonableCoord(b.maxY)
     ) {
-      globalBounds = globalBounds.union(entity.bounds)
+      if (isHatchLayer) {
+        hatchBounds = hatchBounds.union(b)
+      } else {
+        entityBounds = entityBounds.union(b)
+      }
+      if (isPrimaryGeometry) {
+        primaryBounds = primaryBounds.union(b)
+      } else {
+        fallbackBounds = fallbackBounds.union(b)
+      }
     }
+  }
+
+  private fun computeValidatedBounds(): RectD {
+    val ext = headerExtents
+    val geom = if (!primaryBounds.isEmpty) primaryBounds else fallbackBounds
+    if (geom.isEmpty) {
+      return ext ?: RectD(0.0, 0.0, 20000.0, 2400.0)
+    }
+    if (ext == null) return geom
+
+    val geomSpan = maxOf(geom.width, geom.height)
+    val extSpan = maxOf(ext.width, ext.height)
+    // If rendered geometry looks collapsed relative to valid DWG EXTMIN/EXTMAX, use EXTMIN/EXTMAX
+    if (extSpan > 0.0 && geomSpan < extSpan * 0.15) {
+      return ext
+    }
+    // If geometry is within 10x of EXTMIN/EXTMAX, prefer actual rendered geometry bounds
+    if (geomSpan <= extSpan * 10.0) {
+      return geom
+    }
+    // Otherwise clamp runaway outlier coordinates to valid header extents
+    return ext
   }
 
   fun counts(): DwgEntityCounts = DwgEntityCounts(
@@ -297,6 +464,8 @@ class CadDocumentSinkBuilder(
     hatchSkipped = hatchSkipped,
     unsupportedSkipped = unsupportedSkipped,
     proxySkipped = proxySkipped,
+    blocksExpanded = blocksExpanded,
+    diagnosticSummary = diagnosticSummary,
     isExperimentalPartial = isExperimentalPartial,
   )
 
@@ -308,15 +477,37 @@ class CadDocumentSinkBuilder(
     val finalizedLayers = layers.mapValues { (name, layer) ->
       layer.copy(entityCount = layerCounts[name] ?: 0)
     }
-    val safeBounds = if (globalBounds.isEmpty) RectD(0.0, 0.0, 20000.0, 2400.0) else globalBounds
-    val spatialIndex = Quadtree(safeBounds, entities)
-    val hatchSpatialIndex = if (hatchEntities.isNotEmpty()) Quadtree(safeBounds, hatchEntities) else null
+    val safeBounds = computeValidatedBounds()
+    val effectiveUnits = if (hasHeaderUnits) headerUnits else units
+    val entityIndexBounds = if (
+      !entityBounds.isEmpty &&
+      entityBounds.width < MAX_VALID_SPAN &&
+      entityBounds.height < MAX_VALID_SPAN
+    ) {
+      safeBounds.union(entityBounds)
+    } else {
+      safeBounds
+    }
+    val hatchIndexBounds = if (
+      !hatchBounds.isEmpty &&
+      hatchBounds.width < MAX_VALID_SPAN &&
+      hatchBounds.height < MAX_VALID_SPAN
+    ) {
+      hatchBounds
+    } else {
+      safeBounds
+    }
+    val spatialIndex = Quadtree(entityIndexBounds, entities)
+    val hatchSpatialIndex = if (hatchEntities.isNotEmpty()) Quadtree(hatchIndexBounds, hatchEntities) else null
     val warnings = buildList {
       if (isExperimentalPartial) {
         add("Deneysel/kısmi DWG yükleme modu kullanıldı ($versionLabel).")
       }
+      if (diagnosticSummary.isNotBlank()) {
+        add("Teşhis: $diagnosticSummary")
+      }
       if (hatchSkipped > 0) {
-        add("Tarama kotası uygulandı: $hatches hatch, $solids solid alındı ($hatchSkipped sınır segmenti atlandı).")
+        add("Tarama kotası/filtre: $hatches hatch, $solids solid alındı ($hatchSkipped sınır segmenti atlandı).")
       }
       if (proxySkipped > 0 || unsupportedSkipped > 0) {
         add("Atlanan nesneler: $unsupportedSkipped desteklenmeyen, $proxySkipped proxy.")
@@ -340,9 +531,9 @@ class CadDocumentSinkBuilder(
         fileSizeBytes = fileSizeBytes,
         entityCount = entities.size,
         parseDurationMs = parseDurationMs,
-        units = units,
-        widthMeters = safeBounds.width * units.metersPerUnit,
-        heightMeters = safeBounds.height * units.metersPerUnit,
+        units = effectiveUnits,
+        widthMeters = safeBounds.width * effectiveUnits.metersPerUnit,
+        heightMeters = safeBounds.height * effectiveUnits.metersPerUnit,
         isTruncated = truncated,
         isExperimentalPartialLoad = isExperimentalPartial,
         unsupportedEntityCount = unsupportedSkipped,
@@ -350,10 +541,21 @@ class CadDocumentSinkBuilder(
         hatchCount = hatches,
         solidCount = solids,
         hatchSkippedCount = hatchSkipped,
+        blocksExpandedCount = blocksExpanded,
+        diagnosticSummary = diagnosticSummary,
         warnings = warnings,
         quadtreeStats = spatialIndex.stats,
       ),
     )
+  }
+
+  companion object {
+    const val MAX_ABS_COORD = 1e8
+    const val MAX_VALID_SPAN = 1e8
+
+    fun isReasonableCoord(value: Double): Boolean {
+      return value.isFinite() && kotlin.math.abs(value) < MAX_ABS_COORD
+    }
   }
 }
 

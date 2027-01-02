@@ -241,23 +241,58 @@ fun CadGlViewport(
     Canvas(modifier = Modifier.fillMaxSize()) {
       val snap = overlaySnapshot ?: return@Canvas
 
-      // 1. Visible culled CAD TEXT / MTEXT annotations
+      // 1. Visible culled CAD TEXT / MTEXT annotations with rotation, widthFactor & exact anchor alignment
       if (visibleTexts.isNotEmpty()) {
         val native = drawContext.canvas.nativeCanvas
         for (entity in visibleTexts) {
           val (sx, sy) = snap.worldToScreen(entity.position)
-          if (sx < -200f || sx > size.width + 200f || sy < -80f || sy > size.height + 80f) continue
-          val pxHeight = (entity.height * snap.pixelsPerUnit).toFloat().coerceIn(11f, 52f)
+          if (sx < -240f || sx > size.width + 240f || sy < -100f || sy > size.height + 100f) continue
+          val rawPxHeight = (entity.height * snap.pixelsPerUnit).toFloat()
+          if (rawPxHeight < 2.2f) continue
+          val pxHeight = rawPxHeight.coerceIn(4f, 64f)
           textPaint.textSize = pxHeight
+          textPaint.textScaleX = entity.widthFactor.toFloat().coerceIn(0.35f, 2.5f)
           textPaint.color = AciColors.toArgb(document.resolveAciColor(entity), darkBackground)
+
+          val (align, yOffset) = if (entity.isMText) {
+            val hAlign = when (entity.attachment) {
+              2, 5, 8 -> Paint.Align.CENTER
+              3, 6, 9 -> Paint.Align.RIGHT
+              else -> Paint.Align.LEFT
+            }
+            val dy = when (entity.attachment) {
+              1, 2, 3 -> pxHeight * 0.85f  // Top -> shift down from ins_pt
+              4, 5, 6 -> pxHeight * 0.35f  // Middle -> center vertically
+              else -> 0f                   // Bottom -> baseline at ins_pt
+            }
+            hAlign to dy
+          } else {
+            val hAlign = when (entity.horizAlign) {
+              1, 4 -> Paint.Align.CENTER
+              2 -> Paint.Align.RIGHT
+              else -> Paint.Align.LEFT
+            }
+            val dy = when {
+              entity.horizAlign == 4 -> pxHeight * 0.35f
+              entity.vertAlign == 3 -> pxHeight * 0.85f
+              entity.vertAlign == 2 -> pxHeight * 0.35f
+              else -> 0f
+            }
+            hAlign to dy
+          }
+          textPaint.textAlign = align
+
           native.save()
           native.translate(sx, sy)
           if (entity.rotationDeg != 0.0) {
             native.rotate(-entity.rotationDeg.toFloat())
           }
-          native.drawText(entity.text, 0f, 0f, textPaint)
+          native.drawText(entity.text, 0f, yOffset, textPaint)
           native.restore()
         }
+        // Reset paint state for reuse
+        textPaint.textScaleX = 1f
+        textPaint.textAlign = Paint.Align.LEFT
       }
 
       // 2. Active Measurement Ruler Overlay

@@ -265,4 +265,77 @@ class CadCoreEngineTest {
       cacheDir.deleteRecursively()
     }
   }
+
+  @Test
+  fun sinkBuilder_validatesBoundsFiltersExplodedHatchesAndStoresStyledText() {
+    val cacheDir = File.createTempFile("mpcad_cache_v3_", "").apply {
+      delete()
+      mkdirs()
+    }
+    try {
+      val sink = CadDocumentSinkBuilder(
+        fileName = "1646-10_on_izin.dwg",
+        sourceUri = "content://dwg/1646_v3",
+        fileSizeBytes = 19_000_000L,
+      )
+      // Real sheet is 45m x 32m in cm (INSUNITS=5 -> 4500 x 3200)
+      sink.onHeaderInfo(
+        insUnitsCode = 5,
+        extMinX = 0.0,
+        extMinY = 0.0,
+        extMaxX = 4500.0,
+        extMaxY = 3200.0,
+        hasValidExtents = true,
+      )
+      // Only a tiny collapsed line arrived (153 x 9 -> 1.53m x 0.09m if unvalidated)
+      sink.onLine("AKS", 1, 100.0, 100.0, 253.0, 109.0)
+      // Exploded hatch segment far outside valid sheet span -> must go to hatchSkipped
+      sink.onHatchSegment("TARAMA", 8, 0.0, 0.0, 500_000.0, 0.0)
+      // Valid hatch segment stays in hatchEntities
+      sink.onHatchSegment("TARAMA", 8, 10.0, 10.0, 50.0, 50.0)
+      // Styled rotated Turkish text with widthFactor
+      sink.onTextStyled(
+        layer = "YAZI",
+        aciColor = 2,
+        x = 500.0,
+        y = 600.0,
+        height = 25.0,
+        rotationDeg = 90.0,
+        value = "İZDÜŞÜMÜ",
+        isMText = false,
+        widthFactor = 0.8,
+        horizAlign = 1,
+        vertAlign = 2,
+        attachment = 7,
+        rectWidth = 0.0,
+      )
+      sink.onDiagnosticSummary("blk=42 exp=18 ins=20 dim=5/5 ldr=3 pl2d=12 vtx=120 ell=2 spl=0 prx=0 htc=1(atla:1) sld=0 oth=0", 18)
+
+      val doc = sink.buildDocument(parseDurationMs = 80L, versionLabel = "AC1018")
+      // Bounds fall back to validated EXTMIN/EXTMAX instead of collapsing to 1.53m x 0.09m
+      assertEquals(CadUnit.CENTIMETERS, doc.metadata.units)
+      assertEquals(45.0, doc.metadata.widthMeters, 0.01)
+      assertEquals(32.0, doc.metadata.heightMeters, 0.01)
+      assertEquals(1, doc.metadata.hatchCount)
+      assertEquals(1, doc.metadata.hatchSkippedCount)
+      assertEquals(18, doc.metadata.blocksExpandedCount)
+      assertTrue(doc.metadata.diagnosticSummary.contains("exp=18"))
+
+      val txt = doc.entities.filterIsInstance<CadEntity.Text>().single()
+      assertEquals("İZDÜŞÜMÜ", txt.text)
+      assertEquals(90.0, txt.rotationDeg, 1e-4)
+      assertEquals(0.8, txt.widthFactor, 1e-4)
+      assertEquals(1, txt.horizAlign)
+      assertEquals(2, txt.vertAlign)
+
+      val writer = RenderDocumentCache(maxMemoryEntries = 1, metadataCacheDir = cacheDir)
+      writer.put(doc)
+      val reader = RenderDocumentCache(maxMemoryEntries = 1, metadataCacheDir = cacheDir)
+      val meta = reader.getMetadata(doc.sourceUri, doc.metadata.fileSizeBytes)
+      assertEquals(18, meta?.blocksExpandedCount)
+      assertTrue(meta?.diagnosticSummary?.contains("pl2d=12") == true)
+    } finally {
+      cacheDir.deleteRecursively()
+    }
+  }
 }

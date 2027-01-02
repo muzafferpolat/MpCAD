@@ -203,11 +203,11 @@ class CadGlRenderer(
         if (entity is CadEntity.Text) {
           val textPxHeight = entity.height * ppu
           val minTextPx = when (lod) {
-            LodLevel.OVERVIEW -> 9.0
-            LodLevel.MEDIUM -> 6.5
-            LodLevel.DETAIL -> 3.0
+            LodLevel.OVERVIEW -> 7.0
+            LodLevel.MEDIUM -> 4.5
+            LodLevel.DETAIL -> 2.5
           }
-          if (textPxHeight >= minTextPx && reusableVisibleTexts.size < 160) {
+          if (textPxHeight >= minTextPx && reusableVisibleTexts.size < 400) {
             reusableVisibleTexts.add(entity)
           }
           visibleCount++

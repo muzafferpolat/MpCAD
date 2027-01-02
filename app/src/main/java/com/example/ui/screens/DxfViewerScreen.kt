@@ -195,14 +195,17 @@ fun DxfViewerScreen(
               document.skippedCount > 0 ||
               document.totalFillCount > 0 ||
               document.metadata.hatchSkippedCount > 0 ||
+              document.metadata.blocksExpandedCount > 0 ||
+              document.metadata.diagnosticSummary.isNotBlank() ||
               document.metadata.loadedFromCache
             ) {
               val statusParts = buildList {
                 if (document.metadata.loadedFromCache) add("Önbellekten açıldı")
                 if (document.metadata.isExperimentalPartialLoad) add("Deneysel/kısmi yükleme")
+                if (document.metadata.blocksExpandedCount > 0) add("${document.metadata.blocksExpandedCount} blok açıldı")
                 if (document.metadata.hatchCount > 0) add("${document.metadata.hatchCount} hatch")
                 if (document.metadata.solidCount > 0) add("${document.metadata.solidCount} solid")
-                if (document.metadata.hatchSkippedCount > 0) add("${document.metadata.hatchSkippedCount} tarama kota dışı")
+                if (document.metadata.hatchSkippedCount > 0) add("${document.metadata.hatchSkippedCount} tarama atlandı")
                 if (document.metadata.proxyEntityCount > 0) add("${document.metadata.proxyEntityCount} proxy")
                 if (document.metadata.unsupportedEntityCount > 0) add("${document.metadata.unsupportedEntityCount} desteklenmeyen atlandı")
               }
@@ -213,6 +216,15 @@ fun DxfViewerScreen(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
               )
+              if (document.metadata.diagnosticSummary.isNotBlank()) {
+                Text(
+                  text = document.metadata.diagnosticSummary,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = colors.onSurfaceVariant,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
             }
           }
         }

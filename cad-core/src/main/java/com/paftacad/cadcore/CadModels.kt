@@ -203,15 +203,28 @@ sealed class CadEntity {
     val text: String,
     val rotationDeg: Double = 0.0,
     val isMText: Boolean = false,
+    val widthFactor: Double = 1.0,
+    val horizAlign: Int = 0,
+    val vertAlign: Int = 0,
+    val attachment: Int = 1,
+    val rectWidth: Double = 0.0,
     override val isFineDetail: Boolean = true,
   ) : CadEntity() {
     override val bounds: RectD = run {
-      val estimatedWidth = max(height * 0.65 * text.length, height)
+      val safeWf = widthFactor.coerceIn(0.25, 4.0)
+      val estimatedWidth = max(height * 0.65 * safeWf * text.length, height)
+      val rad = Math.toRadians(rotationDeg)
+      val dx = kotlin.math.cos(rad) * estimatedWidth
+      val dy = kotlin.math.sin(rad) * estimatedWidth
+      val hx = -kotlin.math.sin(rad) * height
+      val hy = kotlin.math.cos(rad) * height
+      val x0 = position.x
+      val y0 = position.y
       RectD(
-        minX = position.x,
-        minY = position.y,
-        maxX = position.x + estimatedWidth,
-        maxY = position.y + height * 1.2,
+        minX = min(min(x0, x0 + dx), min(x0 + hx, x0 + dx + hx)),
+        minY = min(min(y0, y0 + dy), min(y0 + hy, y0 + dy + hy)),
+        maxX = max(max(x0, x0 + dx), max(x0 + hx, x0 + dx + hx)),
+        maxY = max(max(y0, y0 + dy), max(y0 + hy, y0 + dy + hy)),
       )
     }
   }
@@ -301,6 +314,8 @@ data class CadMetadata(
   val hatchCount: Int = 0,
   val solidCount: Int = 0,
   val hatchSkippedCount: Int = 0,
+  val blocksExpandedCount: Int = 0,
+  val diagnosticSummary: String = "",
   val loadedFromCache: Boolean = false,
   val warnings: List<String> = emptyList(),
   val quadtreeStats: QuadtreeStats = QuadtreeStats(0, 0, 0),

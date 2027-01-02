@@ -15,6 +15,8 @@ data class RenderCacheEntryInfo(
   val hatchCount: Int = 0,
   val solidCount: Int = 0,
   val hatchSkippedCount: Int = 0,
+  val blocksExpandedCount: Int = 0,
+  val diagnosticSummary: String = "",
   val isExperimentalPartial: Boolean,
   val widthMeters: Double,
   val heightMeters: Double,
@@ -65,6 +67,8 @@ class RenderDocumentCache(
       hatchCount = document.metadata.hatchCount,
       solidCount = document.metadata.solidCount,
       hatchSkippedCount = document.metadata.hatchSkippedCount,
+      blocksExpandedCount = document.metadata.blocksExpandedCount,
+      diagnosticSummary = document.metadata.diagnosticSummary,
       isExperimentalPartial = document.metadata.isExperimentalPartialLoad,
       widthMeters = document.metadata.widthMeters,
       heightMeters = document.metadata.heightMeters,
@@ -120,7 +124,7 @@ class RenderDocumentCache(
       file.parentFile?.mkdirs()
       file.writeText(
         buildString {
-          appendLine("v=2")
+          appendLine("v=3")
           appendLine("key=${info.key}")
           appendLine("name=${info.fileName}")
           appendLine("format=${info.format.name}")
@@ -132,6 +136,8 @@ class RenderDocumentCache(
           appendLine("hatches=${info.hatchCount}")
           appendLine("solids=${info.solidCount}")
           appendLine("hatchSkipped=${info.hatchSkippedCount}")
+          appendLine("blocksExpanded=${info.blocksExpandedCount}")
+          appendLine("diag=${info.diagnosticSummary.replace('\n', ' ')}")
           appendLine("experimental=${info.isExperimentalPartial}")
           appendLine("w=${info.widthMeters}")
           appendLine("h=${info.heightMeters}")
@@ -150,7 +156,7 @@ class RenderDocumentCache(
         val idx = line.indexOf('=')
         if (idx <= 0) null else line.substring(0, idx) to line.substring(idx + 1)
       }.toMap()
-      if (map["v"] != "2" || map["key"] != key) return null
+      if (map["v"] != "3" || map["key"] != key) return null
       RenderCacheEntryInfo(
         key = key,
         fileName = map["name"].orEmpty(),
@@ -163,6 +169,8 @@ class RenderDocumentCache(
         hatchCount = map["hatches"]?.toIntOrNull() ?: 0,
         solidCount = map["solids"]?.toIntOrNull() ?: 0,
         hatchSkippedCount = map["hatchSkipped"]?.toIntOrNull() ?: 0,
+        blocksExpandedCount = map["blocksExpanded"]?.toIntOrNull() ?: 0,
+        diagnosticSummary = map["diag"].orEmpty(),
         isExperimentalPartial = map["experimental"]?.toBooleanStrictOrNull() ?: false,
         widthMeters = map["w"]?.toDoubleOrNull() ?: 0.0,
         heightMeters = map["h"]?.toDoubleOrNull() ?: 0.0,
