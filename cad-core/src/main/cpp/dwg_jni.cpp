@@ -343,9 +343,11 @@ struct SinkMethods {
   jmethodID onInsert = nullptr;
   jmethodID onHatchSegment = nullptr;
   jmethodID onHatchBoundary = nullptr;
+  jmethodID onHatchBoundaryEx = nullptr;
   jmethodID onSolid = nullptr;
   jmethodID onHeaderInfo = nullptr;
   jmethodID onDiagnosticSummary = nullptr;
+  jmethodID onSkipBreakdown = nullptr;
   jmethodID onSummary = nullptr;
   jmethodID onExtendedSummary = nullptr;
 
@@ -377,9 +379,11 @@ struct SinkMethods {
     onTextStyled = TryGetMethod(env, "onTextStyled", "(Ljava/lang/String;IDDDDLjava/lang/String;ZDIIID)V");
     onHatchSegment = TryGetMethod(env, "onHatchSegment", "(Ljava/lang/String;IDDDD)V");
     onHatchBoundary = TryGetMethod(env, "onHatchBoundary", "(Ljava/lang/String;I[DZLjava/lang/String;DDZ)V");
+    onHatchBoundaryEx = TryGetMethod(env, "onHatchBoundaryEx", "(Ljava/lang/String;I[DZLjava/lang/String;DDZZ)V");
     onSolid = TryGetMethod(env, "onSolid", "(Ljava/lang/String;I[D)V");
     onHeaderInfo = TryGetMethod(env, "onHeaderInfo", "(IDDDDZ)V");
     onDiagnosticSummary = TryGetMethod(env, "onDiagnosticSummary", "(Ljava/lang/String;I)V");
+    onSkipBreakdown = TryGetMethod(env, "onSkipBreakdown", "(IIIIIIIII)V");
     onSummary = TryGetMethod(env, "onSummary", "(IIZ)V");
     onExtendedSummary = TryGetMethod(env, "onExtendedSummary", "(IIIIIZ)V");
     return true;
@@ -394,6 +398,11 @@ struct DiagnosticCounters {
   int32_t blocksEmpty = 0;
   int32_t insertsSeen = 0;
   int32_t blocksExpanded = 0;
+  int32_t anonBlocksExpanded = 0;
+  int32_t blocksSkippedMissingHeader = 0;
+  int32_t blocksSkippedEmpty = 0;
+  int32_t blocksSkippedMaxDepth = 0;
+  int32_t blocksSkippedCycle = 0;
   int32_t dimensionsSeen = 0;
   int32_t dimensionsExpanded = 0;
   int32_t leadersSeen = 0;
@@ -401,6 +410,7 @@ struct DiagnosticCounters {
   int32_t vertexSkipped = 0;
   int32_t ellipsesSeen = 0;
   int32_t attribsSeen = 0;
+  int32_t mtextInBlocksEmitted = 0;
   int32_t attdefsSkipped = 0;
   int32_t splinesSkipped = 0;
   int32_t hatchesSeen = 0;
@@ -420,6 +430,11 @@ struct DiagnosticCounters {
   int32_t hatchCurveEllipse = 0;
   int32_t hatchCurveSpline = 0;
   int32_t hatchCurveUnknown = 0;
+  int32_t hatchSplineFallback = 0;
+  int32_t hatchSkippedEmpty = 0;
+  int32_t hatchSkippedSpline = 0;
+  int32_t hatchSkippedBounds = 0;
+  int32_t hatchSkippedQuota = 0;
   int32_t solidsSeen = 0;
   int32_t tracesSeen = 0;
   int32_t faces3dSeen = 0;
@@ -453,15 +468,16 @@ struct DiagnosticCounters {
 
   std::string FormatSummary() const {
     const std::string topOth = FormatTopCounts(otherTypeCounts, 3);
-    char buf[384];
+    char buf[512];
     std::snprintf(
         buf,
         sizeof(buf),
-        "blk=%d(dolu:%d) exp=%d ins=%d dim=%d/%d htc=%d(kat:%d,des:%d,grd:%d,bos:%d,loop:%d,atla:%d) sld=%d trc=%d qsk=%d prx=%d oth=%d[%s]",
-        blockHeaders, blocksWithEntities, blocksExpanded, insertsSeen,
-        dimensionsExpanded, dimensionsSeen,
-        hatchesSeen, hatchSolidSeen, hatchPatternSeen, hatchGradientSeen,
-        hatchEmptyPaths, hatchLoopsEmitted, hatchSkipped,
+        "blk=%d(dolu:%d,anon:%d) exp=%d ins=%d bAtla(hdr:%d,bos:%d,der:%d,dng:%d) att=%d bmtx=%d dim=%d/%d htc=%d(kat:%d,des:%d,splOk:%d,splAtla:%d,bos:%d,snr:%d,kota:%d,loop:%d) sld=%d trc=%d qsk=%d prx=%d oth=%d[%s]",
+        blockHeaders, blocksWithEntities, anonBlocksExpanded, blocksExpanded, insertsSeen,
+        blocksSkippedMissingHeader, blocksSkippedEmpty, blocksSkippedMaxDepth, blocksSkippedCycle,
+        attribsSeen, mtextInBlocksEmitted, dimensionsExpanded, dimensionsSeen,
+        hatchesSeen, hatchSolidSeen, hatchPatternSeen, hatchSplineFallback, hatchSkippedSpline,
+        hatchSkippedEmpty, hatchSkippedBounds, hatchSkippedQuota, hatchLoopsEmitted,
         solidEntitiesEmitted, tracesSeen + faces3dSeen, quotaSkipped,
         proxySkipped, unsupportedSkipped, topOth.c_str());
     return std::string(buf);
@@ -539,6 +555,7 @@ struct ParseContext {
   double maxHatchSegLen = 0.0;
   bool hitMemoryOrJniError = false;
   std::vector<uint64_t> activeBlockStack;
+  std::unordered_set<uint64_t> emittedAttribs;
 
   jstring AllocLayerString(const std::string& name) {
     if (name == "0" || name.empty()) return defaultLayerName;
@@ -627,6 +644,7 @@ struct ParseContext {
     const Vec3 b = xform.TransformPoint(x2, y2, 0.0);
     if (!IsReasonablePoint(a.x, a.y) || !IsReasonablePoint(b.x, b.y)) {
       ++diag.hatchSkipped;
+      ++diag.hatchSkippedBounds;
       return true;
     }
     if (maxHatchSegLen > 1.0) {
@@ -634,11 +652,13 @@ struct ParseContext {
       const double dy = b.y - a.y;
       if (dx * dx + dy * dy > maxHatchSegLen * maxHatchSegLen) {
         ++diag.hatchSkipped;
+        ++diag.hatchSkippedBounds;
         return true;
       }
     }
     if (diag.hatchSegmentsEmitted >= kMaxHatchSegments) {
       ++diag.hatchSkipped;
+      ++diag.hatchSkippedQuota;
       return false;
     }
     env->CallVoidMethod(sinkObj, methods->onHatchSegment, layerName, color, a.x, a.y, b.x, b.y);
@@ -649,11 +669,12 @@ struct ParseContext {
   bool EmitHatchBoundaryLoop(
       jstring layerName, jint color, const std::vector<Vec3>& loopPts,
       bool isSolidFill, const std::string& patternName,
-      double angleDeg, double scale, bool isDouble) {
+      double angleDeg, double scale, bool isDouble, bool hasSplineBoundary) {
     if (loopPts.size() < 3) return false;
-    if (!methods->onHatchBoundary) return false;
+    if (!methods->onHatchBoundary && !methods->onHatchBoundaryEx) return false;
     if (diag.hatchLoopsEmitted >= kMaxHatchFillLoops) {
       ++diag.hatchSkipped;
+      ++diag.hatchSkippedQuota;
       return false;
     }
     // Stride-downsample extremely dense boundary loops so GPU triangulation stays fast
@@ -665,6 +686,7 @@ struct ParseContext {
       const Vec3& p = loopPts[i];
       if (!IsReasonablePoint(p.x, p.y)) {
         ++diag.hatchSkipped;
+        ++diag.hatchSkippedBounds;
         return false;
       }
       if (maxHatchSegLen > 1.0 && !coords.empty()) {
@@ -672,6 +694,7 @@ struct ParseContext {
         const double dy = p.y - coords[coords.size() - 1];
         if (dx * dx + dy * dy > maxHatchSegLen * maxHatchSegLen) {
           ++diag.hatchSkipped;
+          ++diag.hatchSkippedBounds;
           return false;
         }
       }
@@ -680,20 +703,30 @@ struct ParseContext {
     }
     if (coords.size() < 6) {
       ++diag.hatchSkipped;
+      ++diag.hatchSkippedEmpty;
       return false;
     }
     jdoubleArray arr = env->NewDoubleArray(static_cast<jsize>(coords.size()));
     if (!arr) return false;
     env->SetDoubleArrayRegion(arr, 0, static_cast<jsize>(coords.size()), coords.data());
     jstring jPat = SafeNewJString(env, patternName);
-    const double safeAngle = std::isfinite(angleDeg) ? angleDeg : 45.0;
-    const double safeScale = (std::isfinite(scale) && scale > 0.01) ? scale : 1.0;
-    env->CallVoidMethod(sinkObj, methods->onHatchBoundary, layerName, color, arr,
-                        static_cast<jboolean>(isSolidFill), jPat, safeAngle, safeScale,
-                        static_cast<jboolean>(isDouble));
+    const double safeAngle = std::isfinite(angleDeg) ? angleDeg : 0.0;
+    const double safeScale = (std::isfinite(scale) && scale > 0.0) ? scale : 0.0;
+    if (methods->onHatchBoundaryEx) {
+      env->CallVoidMethod(sinkObj, methods->onHatchBoundaryEx, layerName, color, arr,
+                          static_cast<jboolean>(isSolidFill), jPat, safeAngle, safeScale,
+                          static_cast<jboolean>(isDouble), static_cast<jboolean>(hasSplineBoundary));
+    } else {
+      env->CallVoidMethod(sinkObj, methods->onHatchBoundary, layerName, color, arr,
+                          static_cast<jboolean>(isSolidFill), jPat, safeAngle, safeScale,
+                          static_cast<jboolean>(isDouble));
+    }
     env->DeleteLocalRef(jPat);
     env->DeleteLocalRef(arr);
     ++diag.hatchLoopsEmitted;
+    if (hasSplineBoundary) {
+      ++diag.hatchSplineFallback;
+    }
     if (isSolidFill) {
       ++diag.hatchSolidLoopsEmitted;
       ++diag.solidEntitiesEmitted;
@@ -705,6 +738,7 @@ struct ParseContext {
                      const Vec3& p1, const Vec3& p2, const Vec3& p3, const Vec3& p4) {
     if (!methods->onSolid || diag.solidEntitiesEmitted >= kMaxSolidEntities) {
       ++diag.hatchSkipped;
+      ++diag.hatchSkippedQuota;
       return;
     }
     const Vec3 c1 = xform.TransformPoint(p1.x, p1.y, p1.z);
@@ -745,37 +779,76 @@ struct ParseContext {
     return nullptr;
   }
 
-  void ExpandBlock(
+  std::vector<const Dwg_Object*> CollectBlockChildren(const Dwg_Object* blkObj) const {
+    std::vector<const Dwg_Object*> children;
+    if (!blkObj) return children;
+    const uint64_t h = static_cast<uint64_t>(blkObj->handle.value);
+    auto it = entitiesByOwner->find(h);
+    if (it != entitiesByOwner->end() && !it->second.empty()) {
+      return it->second;
+    }
+    // Fallback for AC1018 anonymous (*U*/*D*) or damaged ownerhandle blocks via LibreDWG linked list
+    const Dwg_Object* child = get_first_owned_entity(blkObj);
+    int32_t guard = 0;
+    std::unordered_set<const Dwg_Object*> seen;
+    while (child && guard++ < 65536) {
+      if (!seen.insert(child).second) break;
+      children.push_back(child);
+      child = get_next_owned_entity(blkObj, child);
+    }
+    return children;
+  }
+
+  static bool IsAnonymousBlockName(const char* name) {
+    return name && name[0] == '*';
+  }
+
+  bool ExpandBlock(
       const Dwg_Object* blkObj,
       const Mat4& xform,
       const std::string& parentLayer,
       jint parentColor,
       int depth) {
-    if (!blkObj || depth > kMaxInsertDepth || hitMemoryOrJniError) return;
+    if (!blkObj || hitMemoryOrJniError) return false;
+    if (depth >= kMaxInsertDepth) {
+      ++diag.blocksSkippedMaxDepth;
+      return false;
+    }
     const uint64_t h = static_cast<uint64_t>(blkObj->handle.value);
     if (h != 0 && std::find(activeBlockStack.begin(), activeBlockStack.end(), h) != activeBlockStack.end()) {
-      return;  // Break recursive block cycles
+      ++diag.blocksSkippedCycle;
+      return false;  // Break recursive block cycles
     }
-    auto it = entitiesByOwner->find(h);
-    if (it == entitiesByOwner->end() || it->second.empty()) return;
+    const std::vector<const Dwg_Object*> children = CollectBlockChildren(blkObj);
+    if (children.empty()) {
+      ++diag.blocksSkippedEmpty;
+      return false;
+    }
 
+    const char* bname = ResolveBlockNameFromObj(blkObj);
+    if (IsAnonymousBlockName(bname)) {
+      ++diag.anonBlocksExpanded;
+    }
     activeBlockStack.push_back(h);
-    for (const Dwg_Object* child : it->second) {
+    for (const Dwg_Object* child : children) {
       if (hitMemoryOrJniError) break;
       ProcessEntity(child, xform, parentLayer, parentColor, depth + 1);
     }
     activeBlockStack.pop_back();
+    return true;
   }
 
   void EmitDimensionBlock(const BITCODE_H dimBlockRef, const Mat4& xform,
                           const std::string& layer, jint color, int depth) {
     ++diag.dimensionsSeen;
     const Dwg_Object* dimBlk = ResolveBlockRef(dimBlockRef);
-    if (!dimBlk) return;
-    auto it = entitiesByOwner->find(static_cast<uint64_t>(dimBlk->handle.value));
-    if (it == entitiesByOwner->end() || it->second.empty()) return;
-    ++diag.dimensionsExpanded;
-    ExpandBlock(dimBlk, xform, layer, color, depth);
+    if (!dimBlk) {
+      ++diag.blocksSkippedMissingHeader;
+      return;
+    }
+    if (ExpandBlock(dimBlk, xform, layer, color, depth)) {
+      ++diag.dimensionsExpanded;
+    }
   }
 
   void ProcessEntity(
@@ -842,25 +915,40 @@ struct ParseContext {
       const Mat4 localXform = Mat4::FromInsert(insPt, scale, ins->rotation, extr, basePt);
       const Mat4 combined = Mat4::Multiply(xform, localXform);
 
-      // Expand block contents if available & within depth limit
+      // Expand block contents recursively (maxDepth=8, including anonymous *U*/*D* blocks)
       bool expanded = false;
-      if (blkObj && depth < kMaxInsertDepth) {
-        auto it = entitiesByOwner->find(static_cast<uint64_t>(blkObj->handle.value));
-        if (it != entitiesByOwner->end() && !it->second.empty()) {
-          ++diag.blocksExpanded;
-          ExpandBlock(blkObj, combined, effectiveLayer, aciColor, depth);
-          expanded = true;
-        }
+      if (!blkObj) {
+        ++diag.blocksSkippedMissingHeader;
+      } else if (ExpandBlock(blkObj, combined, effectiveLayer, aciColor, depth)) {
+        ++diag.blocksExpanded;
+        expanded = true;
       }
 
-      // Emit owned ATTRIB texts using parent transform (AutoCAD stores ATTRIB in owner WCS)
+      // Emit owned ATTRIB texts using parent transform (dedup across owner map + ins->attribs[])
+      auto tryEmitAttrib = [&](const Dwg_Object* sub) {
+        if (!sub || sub->fixedtype != DWG_TYPE_ATTRIB) return;
+        const uint64_t ah = static_cast<uint64_t>(sub->handle.value);
+        if (ah != 0 && !emittedAttribs.insert(ah).second) return;
+        ProcessEntity(sub, xform, effectiveLayer, aciColor, depth + 1);
+      };
       auto attrIt = entitiesByOwner->find(static_cast<uint64_t>(obj->handle.value));
       if (attrIt != entitiesByOwner->end()) {
         for (const Dwg_Object* sub : attrIt->second) {
-          if (sub && sub->fixedtype == DWG_TYPE_ATTRIB) {
-            ProcessEntity(sub, xform, effectiveLayer, aciColor, depth + 1);
-          }
+          tryEmitAttrib(sub);
         }
+      }
+      if (ins->has_attribs && ins->attribs && ins->num_owned > 0 && ins->num_owned < 4096) {
+        for (BITCODE_BL a = 0; a < ins->num_owned; ++a) {
+          const BITCODE_H aRef = ins->attribs[a];
+          if (!aRef) continue;
+          const Dwg_Object* aObj = aRef->obj ? aRef->obj : dwg_resolve_handle(dwg, aRef->absolute_ref);
+          tryEmitAttrib(aObj);
+        }
+      } else if (ins->has_attribs && ins->first_attrib) {
+        const Dwg_Object* firstObj = ins->first_attrib->obj
+                                         ? ins->first_attrib->obj
+                                         : dwg_resolve_handle(dwg, ins->first_attrib->absolute_ref);
+        tryEmitAttrib(firstObj);
       }
 
       // Keep lightweight Insert anchor only when block couldn't be expanded
@@ -960,6 +1048,8 @@ struct ParseContext {
 
         if (!hatch->paths || hatch->num_paths == 0 || hatch->num_paths > 65536) {
           ++diag.hatchEmptyPaths;
+          ++diag.hatchSkippedEmpty;
+          ++diag.hatchSkipped;
           break;
         }
 
@@ -1015,6 +1105,43 @@ struct ParseContext {
           double minX = 0.0, minY = 0.0, maxX = 0.0, maxY = 0.0;
           BITCODE_BL flag = 0;
           bool closed = true;
+          bool hasSpline = false;
+        };
+
+        auto appendSampledSpline = [&](std::vector<Vec3>& loop, const std::vector<Vec3>& rawPts) -> bool {
+          if (rawPts.size() < 2) return false;
+          if (rawPts.size() == 2) {
+            appendUniquePt(loop, rawPts[0].x, rawPts[0].y);
+            appendUniquePt(loop, rawPts[1].x, rawPts[1].y);
+            return true;
+          }
+          const size_t n = rawPts.size();
+          // Bounded smooth Catmull-Rom spline sampling (max 48 pts per segment)
+          const size_t maxSamples = 48;
+          const size_t segs = n - 1;
+          const int subSteps = std::max(1, std::min(6, static_cast<int>(maxSamples / segs)));
+          for (size_t k = 0; k < segs; ++k) {
+            const Vec3& p0 = (k == 0) ? rawPts[0] : rawPts[k - 1];
+            const Vec3& p1 = rawPts[k];
+            const Vec3& p2 = rawPts[k + 1];
+            const Vec3& p3 = (k + 2 < n) ? rawPts[k + 2] : rawPts[n - 1];
+            for (int st = 0; st < subSteps; ++st) {
+              const double t = static_cast<double>(st) / static_cast<double>(subSteps);
+              const double t2 = t * t;
+              const double t3 = t2 * t;
+              const double sx = 0.5 * ((2.0 * p1.x) +
+                                       (-p0.x + p2.x) * t +
+                                       (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2 +
+                                       (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
+              const double sy = 0.5 * ((2.0 * p1.y) +
+                                       (-p0.y + p2.y) * t +
+                                       (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2 +
+                                       (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+              appendUniquePt(loop, sx, sy);
+            }
+          }
+          appendUniquePt(loop, rawPts.back().x, rawPts.back().y);
+          return true;
         };
 
         std::vector<CollectedLoop> loops;
@@ -1024,10 +1151,12 @@ struct ParseContext {
           const Dwg_HATCH_Path& path = hatch->paths[p];
           if (path.num_segs_or_paths > kMaxSingleHatchPathSegs) {
             ++diag.hatchSkipped;
+            ++diag.hatchSkippedQuota;
             continue;
           }
           std::vector<Vec3> loopPts;
           bool isClosed = true;
+          bool pathHasSpline = false;
           const bool isPolylinePath = (path.flag & 2) != 0;
           if (isPolylinePath && path.polyline_paths && path.num_segs_or_paths >= 2) {
             ++diag.hatchPolyPaths;
@@ -1091,14 +1220,27 @@ struct ParseContext {
                 }
               } else if (seg.curve_type == 4) {
                 ++diag.hatchCurveSpline;
+                std::vector<Vec3> rawSplinePts;
                 if (seg.fitpts && seg.num_fitpts >= 2 && seg.num_fitpts < 512) {
+                  rawSplinePts.reserve(seg.num_fitpts);
                   for (BITCODE_BL k = 0; k < seg.num_fitpts; ++k) {
-                    appendUniquePt(loopPts, seg.fitpts[k].x, seg.fitpts[k].y);
+                    const double sx = seg.fitpts[k].x;
+                    const double sy = seg.fitpts[k].y;
+                    if (std::isfinite(sx) && std::isfinite(sy)) rawSplinePts.push_back(Vec3{sx, sy, 0.0});
                   }
                 } else if (seg.control_points && seg.num_control_points >= 2 && seg.num_control_points < 512) {
+                  rawSplinePts.reserve(seg.num_control_points);
                   for (BITCODE_BL k = 0; k < seg.num_control_points; ++k) {
-                    appendUniquePt(loopPts, seg.control_points[k].point.x, seg.control_points[k].point.y);
+                    const double sx = seg.control_points[k].point.x;
+                    const double sy = seg.control_points[k].point.y;
+                    if (std::isfinite(sx) && std::isfinite(sy)) rawSplinePts.push_back(Vec3{sx, sy, 0.0});
                   }
+                }
+                if (appendSampledSpline(loopPts, rawSplinePts)) {
+                  pathHasSpline = true;
+                } else {
+                  ++diag.hatchSkippedSpline;
+                  ++diag.hatchSkipped;
                 }
               } else {
                 ++diag.hatchCurveUnknown;
@@ -1123,7 +1265,11 @@ struct ParseContext {
             cl.pts = std::move(loopPts);
             cl.flag = path.flag;
             cl.closed = isClosed;
+            cl.hasSpline = pathHasSpline;
             loops.push_back(std::move(cl));
+          } else {
+            ++diag.hatchSkippedEmpty;
+            ++diag.hatchSkipped;
           }
         }
 
@@ -1147,12 +1293,14 @@ struct ParseContext {
           }
           if (isInnerHole) ++diag.hatchHoleLoops;
 
-          if (!isInnerHole && cur.closed && cur.pts.size() >= 3 && methods->onHatchBoundary) {
+          if (!isInnerHole && cur.closed && cur.pts.size() >= 3 &&
+              (methods->onHatchBoundaryEx || methods->onHatchBoundary)) {
             if (!EmitHatchBoundaryLoop(layerName, aciColor, cur.pts, isSolidFill,
-                                       rawPat, patAngleDeg, patScale, isDouble)) {
+                                       rawPat, patAngleDeg, patScale, isDouble, cur.hasSpline)) {
               if (diag.hatchLoopsEmitted >= kMaxHatchFillLoops) quotaFull = true;
             }
           } else if (methods->onHatchSegment) {
+            if (cur.hasSpline) ++diag.hatchSplineFallback;
             const size_t n = cur.pts.size();
             const size_t segCount = (cur.closed && n > 2) ? n : (n - 1);
             for (size_t s = 0; s < segCount && !quotaFull; ++s) {
@@ -1408,15 +1556,16 @@ struct ParseContext {
       case DWG_TYPE_TEXT: {
         const Dwg_Entity_TEXT* txt = ent->tio.TEXT;
         if (txt && txt->text_value && txt->text_value[0] != '\0') {
+          const Mat4 tXform = Mat4::Multiply(xform, Mat4::FromExtrusion(txt->extrusion.x, txt->extrusion.y, txt->extrusion.z));
           const bool useAlign = (txt->horiz_alignment != 0 || txt->vert_alignment != 0) &&
                                 IsReasonablePoint(txt->alignment_pt.x, txt->alignment_pt.y) &&
                                 (std::abs(txt->alignment_pt.x) > 1e-6 || std::abs(txt->alignment_pt.y) > 1e-6);
           const double ax = useAlign ? txt->alignment_pt.x : txt->ins_pt.x;
           const double ay = useAlign ? txt->alignment_pt.y : txt->ins_pt.y;
-          const Vec3 wp = xform.TransformPoint(ax, ay, 0.0);
-          const Vec3 dir = xform.TransformDir(std::cos(txt->rotation), std::sin(txt->rotation), 0.0);
+          const Vec3 wp = tXform.TransformPoint(ax, ay, 0.0);
+          const Vec3 dir = tXform.TransformDir(std::cos(txt->rotation), std::sin(txt->rotation), 0.0);
           const double rotDeg = std::atan2(dir.y, dir.x) * kRadToDeg;
-          const double h = txt->height * xform.ScaleYMagnitude();
+          const double h = txt->height * tXform.ScaleYMagnitude();
           EmitTextStyledInternal(layerName, aciColor, wp, h, rotDeg, txt->text_value, JNI_FALSE,
                                  txt->width_factor, static_cast<jint>(txt->horiz_alignment),
                                  static_cast<jint>(txt->vert_alignment), 7, 0.0);
@@ -1427,15 +1576,16 @@ struct ParseContext {
         ++diag.attribsSeen;
         const Dwg_Entity_ATTRIB* att = ent->tio.ATTRIB;
         if (att && att->text_value && att->text_value[0] != '\0') {
+          const Mat4 aXform = Mat4::Multiply(xform, Mat4::FromExtrusion(att->extrusion.x, att->extrusion.y, att->extrusion.z));
           const bool useAlign = (att->horiz_alignment != 0 || att->vert_alignment != 0) &&
                                 IsReasonablePoint(att->alignment_pt.x, att->alignment_pt.y) &&
                                 (std::abs(att->alignment_pt.x) > 1e-6 || std::abs(att->alignment_pt.y) > 1e-6);
           const double ax = useAlign ? att->alignment_pt.x : att->ins_pt.x;
           const double ay = useAlign ? att->alignment_pt.y : att->ins_pt.y;
-          const Vec3 wp = xform.TransformPoint(ax, ay, 0.0);
-          const Vec3 dir = xform.TransformDir(std::cos(att->rotation), std::sin(att->rotation), 0.0);
+          const Vec3 wp = aXform.TransformPoint(ax, ay, 0.0);
+          const Vec3 dir = aXform.TransformDir(std::cos(att->rotation), std::sin(att->rotation), 0.0);
           const double rotDeg = std::atan2(dir.y, dir.x) * kRadToDeg;
-          const double h = att->height * xform.ScaleYMagnitude();
+          const double h = att->height * aXform.ScaleYMagnitude();
           EmitTextStyledInternal(layerName, aciColor, wp, h, rotDeg, att->text_value, JNI_FALSE,
                                  att->width_factor, static_cast<jint>(att->horiz_alignment),
                                  static_cast<jint>(att->vert_alignment), 7, 0.0);
@@ -1445,6 +1595,7 @@ struct ParseContext {
       case DWG_TYPE_MTEXT: {
         const Dwg_Entity_MTEXT* mtxt = ent->tio.MTEXT;
         if (mtxt && mtxt->text && mtxt->text[0] != '\0') {
+          // MTEXT ins_pt and x_axis_dir are already in enclosing WCS/block space
           const Vec3 wp = xform.TransformPoint(
               mtxt->ins_pt.x, mtxt->ins_pt.y,
               std::isfinite(mtxt->ins_pt.z) ? mtxt->ins_pt.z : 0.0);
@@ -1457,6 +1608,7 @@ struct ParseContext {
           const Vec3 dir = xform.TransformDir(dx, dy, 0.0);
           const double rotDeg = std::atan2(dir.y, dir.x) * kRadToDeg;
           const double h = mtxt->text_height * xform.ScaleYMagnitude();
+          if (depth > 0) ++diag.mtextInBlocksEmitted;
           EmitTextStyledInternal(layerName, aciColor, wp, h, rotDeg, mtxt->text, JNI_TRUE,
                                  1.0, 0, 0, static_cast<jint>(mtxt->attachment), mtxt->rect_width);
         }
@@ -1633,7 +1785,9 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
 
   for (const auto& kv : blockByHandle) {
     auto eIt = entitiesByOwner.find(kv.first);
-    if (eIt != entitiesByOwner.end() && !eIt->second.empty()) {
+    const bool hasByOwner = (eIt != entitiesByOwner.end() && !eIt->second.empty());
+    const bool hasByLinked = !hasByOwner && (get_first_owned_entity(kv.second) != nullptr);
+    if (hasByOwner || hasByLinked) {
       ++ctx.diag.blocksWithEntities;
     } else {
       ++ctx.diag.blocksEmpty;
@@ -1693,13 +1847,18 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
   LOGW("DWG %s parsed: objects=%u layers=%zu streamed=%d ext=[%.2f,%.2f..%.2f,%.2f] validExt=%d units=%d diag={%s}",
        magic, dwg.num_objects, emittedLayers.size(), ctx.diag.streamedEntities,
        extMinX, extMinY, extMaxX, extMaxY, hasValidExtents ? 1 : 0, insUnits, diagSummary.c_str());
-  LOGW("DWG %s subtypes: othTop={%s} hatchPat={%s} hatchMeta(def=%d,noDef=%d,holes=%d) hatchPaths(poly=%d,edge=%d,empty=%d) curves(line=%d,arc=%d,ell=%d,spl=%d,unk=%d) blocks(hdr=%d,nonEmpty=%d,empty=%d,names=[%s])",
+  LOGW("DWG %s subtypes: othTop={%s} hatchPat={%s} hatchMeta(def=%d,noDef=%d,holes=%d,splOk=%d,splAtla=%d,bos=%d,snr=%d,kota=%d) hatchPaths(poly=%d,edge=%d,empty=%d) curves(line=%d,arc=%d,ell=%d,spl=%d,unk=%d) blocks(hdr=%d,nonEmpty=%d,empty=%d,anon=%d,skipHdr=%d,skipEmp=%d,skipDepth=%d,skipCycle=%d,names=[%s])",
        magic, topOthLog.c_str(), topPatLog.c_str(),
        ctx.diag.hatchWithDefLines, ctx.diag.hatchNoDefLines, ctx.diag.hatchHoleLoops,
+       ctx.diag.hatchSplineFallback, ctx.diag.hatchSkippedSpline, ctx.diag.hatchSkippedEmpty,
+       ctx.diag.hatchSkippedBounds, ctx.diag.hatchSkippedQuota,
        ctx.diag.hatchPolyPaths, ctx.diag.hatchEdgePaths, ctx.diag.hatchEmptyPaths,
        ctx.diag.hatchCurveLine, ctx.diag.hatchCurveArc, ctx.diag.hatchCurveEllipse,
        ctx.diag.hatchCurveSpline, ctx.diag.hatchCurveUnknown,
-       ctx.diag.blockHeaders, ctx.diag.blocksWithEntities, ctx.diag.blocksEmpty, blkNames.c_str());
+       ctx.diag.blockHeaders, ctx.diag.blocksWithEntities, ctx.diag.blocksEmpty,
+       ctx.diag.anonBlocksExpanded, ctx.diag.blocksSkippedMissingHeader,
+       ctx.diag.blocksSkippedEmpty, ctx.diag.blocksSkippedMaxDepth, ctx.diag.blocksSkippedCycle,
+       blkNames.c_str());
 
   if (!ctx.hitMemoryOrJniError) {
     if (methods.onDiagnosticSummary) {
@@ -1707,6 +1866,20 @@ ErrorCode ParseWithLibreDwg(JNIEnv* env, const char* filePath, int64_t maxBytes,
       env->CallVoidMethod(sinkObj, methods.onDiagnosticSummary, jDiag,
                           static_cast<jint>(ctx.diag.blocksExpanded));
       env->DeleteLocalRef(jDiag);
+      if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+
+    if (methods.onSkipBreakdown) {
+      env->CallVoidMethod(sinkObj, methods.onSkipBreakdown,
+                          static_cast<jint>(ctx.diag.blocksSkippedMissingHeader),
+                          static_cast<jint>(ctx.diag.blocksSkippedEmpty),
+                          static_cast<jint>(ctx.diag.blocksSkippedMaxDepth),
+                          static_cast<jint>(ctx.diag.blocksSkippedCycle),
+                          static_cast<jint>(ctx.diag.anonBlocksExpanded),
+                          static_cast<jint>(ctx.diag.hatchSplineFallback),
+                          static_cast<jint>(ctx.diag.hatchSkippedSpline),
+                          static_cast<jint>(ctx.diag.hatchSkippedBounds),
+                          static_cast<jint>(ctx.diag.hatchSkippedQuota));
       if (env->ExceptionCheck()) env->ExceptionClear();
     }
 

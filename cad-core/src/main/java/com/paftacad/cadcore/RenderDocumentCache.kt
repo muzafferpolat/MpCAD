@@ -16,6 +16,15 @@ data class RenderCacheEntryInfo(
   val solidCount: Int = 0,
   val hatchSkippedCount: Int = 0,
   val blocksExpandedCount: Int = 0,
+  val anonBlocksExpandedCount: Int = 0,
+  val blocksSkippedMissingHeader: Int = 0,
+  val blocksSkippedEmpty: Int = 0,
+  val blocksSkippedMaxDepth: Int = 0,
+  val blocksSkippedCycle: Int = 0,
+  val hatchSplineFallbackCount: Int = 0,
+  val hatchSkippedSplineCount: Int = 0,
+  val hatchSkippedBoundsCount: Int = 0,
+  val hatchSkippedQuotaCount: Int = 0,
   val diagnosticSummary: String = "",
   val isExperimentalPartial: Boolean,
   val widthMeters: Double,
@@ -68,6 +77,15 @@ class RenderDocumentCache(
       solidCount = document.metadata.solidCount,
       hatchSkippedCount = document.metadata.hatchSkippedCount,
       blocksExpandedCount = document.metadata.blocksExpandedCount,
+      anonBlocksExpandedCount = document.metadata.anonBlocksExpandedCount,
+      blocksSkippedMissingHeader = document.metadata.blocksSkippedMissingHeader,
+      blocksSkippedEmpty = document.metadata.blocksSkippedEmpty,
+      blocksSkippedMaxDepth = document.metadata.blocksSkippedMaxDepth,
+      blocksSkippedCycle = document.metadata.blocksSkippedCycle,
+      hatchSplineFallbackCount = document.metadata.hatchSplineFallbackCount,
+      hatchSkippedSplineCount = document.metadata.hatchSkippedSplineCount,
+      hatchSkippedBoundsCount = document.metadata.hatchSkippedBoundsCount,
+      hatchSkippedQuotaCount = document.metadata.hatchSkippedQuotaCount,
       diagnosticSummary = document.metadata.diagnosticSummary,
       isExperimentalPartial = document.metadata.isExperimentalPartialLoad,
       widthMeters = document.metadata.widthMeters,
@@ -124,7 +142,7 @@ class RenderDocumentCache(
       file.parentFile?.mkdirs()
       file.writeText(
         buildString {
-          appendLine("v=3")
+          appendLine("v=4")
           appendLine("key=${info.key}")
           appendLine("name=${info.fileName}")
           appendLine("format=${info.format.name}")
@@ -137,6 +155,15 @@ class RenderDocumentCache(
           appendLine("solids=${info.solidCount}")
           appendLine("hatchSkipped=${info.hatchSkippedCount}")
           appendLine("blocksExpanded=${info.blocksExpandedCount}")
+          appendLine("anonBlocksExpanded=${info.anonBlocksExpandedCount}")
+          appendLine("blkSkipHdr=${info.blocksSkippedMissingHeader}")
+          appendLine("blkSkipEmpty=${info.blocksSkippedEmpty}")
+          appendLine("blkSkipDepth=${info.blocksSkippedMaxDepth}")
+          appendLine("blkSkipCycle=${info.blocksSkippedCycle}")
+          appendLine("htcSplFallback=${info.hatchSplineFallbackCount}")
+          appendLine("htcSkipSpl=${info.hatchSkippedSplineCount}")
+          appendLine("htcSkipBounds=${info.hatchSkippedBoundsCount}")
+          appendLine("htcSkipQuota=${info.hatchSkippedQuotaCount}")
           appendLine("diag=${info.diagnosticSummary.replace('\n', ' ')}")
           appendLine("experimental=${info.isExperimentalPartial}")
           appendLine("w=${info.widthMeters}")
@@ -156,7 +183,8 @@ class RenderDocumentCache(
         val idx = line.indexOf('=')
         if (idx <= 0) null else line.substring(0, idx) to line.substring(idx + 1)
       }.toMap()
-      if (map["v"] != "3" || map["key"] != key) return null
+      val version = map["v"]
+      if ((version != "3" && version != "4") || map["key"] != key) return null
       RenderCacheEntryInfo(
         key = key,
         fileName = map["name"].orEmpty(),
@@ -170,6 +198,15 @@ class RenderDocumentCache(
         solidCount = map["solids"]?.toIntOrNull() ?: 0,
         hatchSkippedCount = map["hatchSkipped"]?.toIntOrNull() ?: 0,
         blocksExpandedCount = map["blocksExpanded"]?.toIntOrNull() ?: 0,
+        anonBlocksExpandedCount = map["anonBlocksExpanded"]?.toIntOrNull() ?: 0,
+        blocksSkippedMissingHeader = map["blkSkipHdr"]?.toIntOrNull() ?: 0,
+        blocksSkippedEmpty = map["blkSkipEmpty"]?.toIntOrNull() ?: 0,
+        blocksSkippedMaxDepth = map["blkSkipDepth"]?.toIntOrNull() ?: 0,
+        blocksSkippedCycle = map["blkSkipCycle"]?.toIntOrNull() ?: 0,
+        hatchSplineFallbackCount = map["htcSplFallback"]?.toIntOrNull() ?: 0,
+        hatchSkippedSplineCount = map["htcSkipSpl"]?.toIntOrNull() ?: 0,
+        hatchSkippedBoundsCount = map["htcSkipBounds"]?.toIntOrNull() ?: 0,
+        hatchSkippedQuotaCount = map["htcSkipQuota"]?.toIntOrNull() ?: 0,
         diagnosticSummary = map["diag"].orEmpty(),
         isExperimentalPartial = map["experimental"]?.toBooleanStrictOrNull() ?: false,
         widthMeters = map["w"]?.toDoubleOrNull() ?: 0.0,

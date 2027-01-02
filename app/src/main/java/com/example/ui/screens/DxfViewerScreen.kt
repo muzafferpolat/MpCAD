@@ -191,34 +191,57 @@ fun DxfViewerScreen(
               TelemetryStat("KARE", "${"%.1f".format(telemetry.frameTimeMs)}ms", colors.secondary)
               TelemetryStat("ZOOM", "%${telemetry.zoomPercent}", colors.onSurface)
             }
+            val meta = document.metadata
+            val hasBlockSkips = meta.blocksSkippedMissingHeader > 0 ||
+              meta.blocksSkippedEmpty > 0 ||
+              meta.blocksSkippedMaxDepth > 0 ||
+              meta.blocksSkippedCycle > 0
+            val hasHatchDetails = meta.hatchSplineFallbackCount > 0 ||
+              meta.hatchSkippedSplineCount > 0 ||
+              meta.hatchSkippedBoundsCount > 0 ||
+              meta.hatchSkippedQuotaCount > 0
             if (document.isPartialLoad ||
               document.skippedCount > 0 ||
               document.totalFillCount > 0 ||
-              document.metadata.hatchSkippedCount > 0 ||
-              document.metadata.blocksExpandedCount > 0 ||
-              document.metadata.diagnosticSummary.isNotBlank() ||
-              document.metadata.loadedFromCache
+              meta.hatchSkippedCount > 0 ||
+              meta.blocksExpandedCount > 0 ||
+              meta.anonBlocksExpandedCount > 0 ||
+              hasBlockSkips ||
+              hasHatchDetails ||
+              meta.diagnosticSummary.isNotBlank() ||
+              meta.loadedFromCache
             ) {
               val statusParts = buildList {
-                if (document.metadata.loadedFromCache) add("Önbellekten açıldı")
-                if (document.metadata.isExperimentalPartialLoad) add("Deneysel/kısmi yükleme")
-                if (document.metadata.blocksExpandedCount > 0) add("${document.metadata.blocksExpandedCount} blok açıldı")
-                if (document.metadata.hatchCount > 0) add("${document.metadata.hatchCount} hatch")
-                if (document.metadata.solidCount > 0) add("${document.metadata.solidCount} solid")
-                if (document.metadata.hatchSkippedCount > 0) add("${document.metadata.hatchSkippedCount} tarama atlandı")
-                if (document.metadata.proxyEntityCount > 0) add("${document.metadata.proxyEntityCount} proxy")
-                if (document.metadata.unsupportedEntityCount > 0) add("${document.metadata.unsupportedEntityCount} desteklenmeyen atlandı")
+                if (meta.loadedFromCache) add("Önbellekten açıldı")
+                if (meta.isExperimentalPartialLoad) add("Deneysel/kısmi yükleme")
+                if (meta.blocksExpandedCount > 0 || meta.anonBlocksExpandedCount > 0) {
+                  val anonSuffix = if (meta.anonBlocksExpandedCount > 0) " (${meta.anonBlocksExpandedCount} anon)" else ""
+                  add("${meta.blocksExpandedCount} blok açıldı$anonSuffix")
+                }
+                if (meta.blocksSkippedMissingHeader > 0) add("${meta.blocksSkippedMissingHeader} eksik blk")
+                if (meta.blocksSkippedEmpty > 0) add("${meta.blocksSkippedEmpty} boş blk")
+                if (meta.blocksSkippedMaxDepth > 0) add("${meta.blocksSkippedMaxDepth} derinlik limiti")
+                if (meta.blocksSkippedCycle > 0) add("${meta.blocksSkippedCycle} döngü blk")
+                if (meta.hatchCount > 0) add("${meta.hatchCount} hatch")
+                if (meta.solidCount > 0) add("${meta.solidCount} solid")
+                if (meta.hatchSplineFallbackCount > 0) add("${meta.hatchSplineFallbackCount} spline yedek")
+                if (meta.hatchSkippedSplineCount > 0) add("${meta.hatchSkippedSplineCount} spline atlandı")
+                if (meta.hatchSkippedBoundsCount > 0) add("${meta.hatchSkippedBoundsCount} sınır dışı")
+                if (meta.hatchSkippedQuotaCount > 0) add("${meta.hatchSkippedQuotaCount} kota atlandı")
+                if (meta.hatchSkippedCount > 0 && !hasHatchDetails) add("${meta.hatchSkippedCount} tarama atlandı")
+                if (meta.proxyEntityCount > 0) add("${meta.proxyEntityCount} proxy")
+                if (meta.unsupportedEntityCount > 0) add("${meta.unsupportedEntityCount} desteklenmeyen atlandı")
               }
               Text(
                 text = statusParts.joinToString("  •  "),
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.secondary,
-                maxLines = 2,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
               )
-              if (document.metadata.diagnosticSummary.isNotBlank()) {
+              if (meta.diagnosticSummary.isNotBlank()) {
                 Text(
-                  text = document.metadata.diagnosticSummary,
+                  text = meta.diagnosticSummary,
                   style = MaterialTheme.typography.labelSmall,
                   color = colors.onSurfaceVariant,
                   maxLines = 2,

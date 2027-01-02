@@ -421,4 +421,100 @@ class CadCoreEngineTest {
     assertTrue(!fills[2].hasPatternData)
     assertEquals(1, doc.hatchSpatialIndex?.query(RectD(10.0, 5.0, 190.0, 25.0))?.size)
   }
+
+  @Test
+  fun sinkBuilder_tracksSplineFallbackAndSkipBreakdownAndPersistsCacheV4() {
+    val cacheDir = File.createTempFile("mpcad_cache_v4_", "").apply {
+      delete()
+      mkdirs()
+    }
+    try {
+      val sink = CadDocumentSinkBuilder(
+        fileName = "1646-10_spline.dwg",
+        sourceUri = "content://dwg/1646_v4",
+        fileSizeBytes = 19_200_000L,
+        maxHatchEntities = 10,
+      )
+      sink.onHeaderInfo(5, 0.0, 0.0, 4000.0, 3000.0, hasValidExtents = true)
+      sink.onLine("AKS", 1, 0.0, 0.0, 1000.0, 0.0)
+      sink.onTextStyled(
+        layer = "YAZI",
+        aciColor = 2,
+        x = 200.0,
+        y = 300.0,
+        height = 18.0,
+        rotationDeg = 0.0,
+        value = "{\\fArial|c162;Blok İçi MTEXT %%c14}",
+        isMText = true,
+        widthFactor = 1.0,
+        horizAlign = 0,
+        vertAlign = 0,
+        attachment = 1,
+        rectWidth = 120.0,
+      )
+      // Spline-bounded HATCH must stay in hatchEntities with hasSplineBoundary=true
+      sink.onHatchBoundaryEx(
+        layer = "PEYZAJ",
+        aciColor = 3,
+        coordsXY = doubleArrayOf(10.0, 10.0, 120.0, 15.0, 140.0, 80.0, 40.0, 95.0),
+        isSolidFill = false,
+        patternName = "",
+        patternAngleDeg = 0.0,
+        patternScale = 0.0,
+        isDouble = false,
+        hasSplineBoundary = true,
+      )
+      sink.onDiagnosticSummary("blk=12(dolu:9,anon:4) exp=9", 9)
+      sink.onSkipBreakdown(
+        blocksSkippedMissingHeader = 3,
+        blocksSkippedEmpty = 2,
+        blocksSkippedMaxDepth = 1,
+        blocksSkippedCycle = 1,
+        anonBlocksExpanded = 4,
+        hatchSplineFallback = 1,
+        hatchSkippedSpline = 2,
+        hatchSkippedBounds = 5,
+        hatchSkippedQuota = 7,
+      )
+
+      val doc = sink.buildDocument(parseDurationMs = 55L, versionLabel = "AC1018")
+      val counts = sink.counts()
+      val splineFill = doc.hatchEntities.filterIsInstance<CadEntity.HatchFill>().single()
+      assertTrue(splineFill.hasSplineBoundary)
+      assertEquals(HatchFillStyle.BOUNDARY_ONLY, splineFill.fillStyle)
+      assertEquals(1, counts.hatchSplineFallback)
+      assertEquals(2, counts.hatchSkippedSpline)
+      assertEquals(5, counts.hatchSkippedBounds)
+      assertEquals(7, counts.hatchSkippedQuota)
+      assertEquals(3, counts.blocksSkippedMissingHeader)
+      assertEquals(2, counts.blocksSkippedEmpty)
+      assertEquals(1, counts.blocksSkippedMaxDepth)
+      assertEquals(1, counts.blocksSkippedCycle)
+      assertEquals(4, counts.anonBlocksExpanded)
+
+      assertEquals(1, doc.metadata.hatchSplineFallbackCount)
+      assertEquals(3, doc.metadata.blocksSkippedMissingHeader)
+      assertEquals(4, doc.metadata.anonBlocksExpandedCount)
+      assertTrue(doc.metadata.warnings.any { it.contains("eksik_header=3") })
+      assertTrue(doc.metadata.warnings.any { it.contains("Spline sınırlı 1 tarama") })
+      assertEquals("Blok İçi MTEXT Ø14", doc.entities.filterIsInstance<CadEntity.Text>().single().text)
+
+      // Cache v4 persists and restores all new breakdown counters
+      val writer = RenderDocumentCache(maxMemoryEntries = 1, metadataCacheDir = cacheDir)
+      writer.put(doc)
+      val reader = RenderDocumentCache(maxMemoryEntries = 1, metadataCacheDir = cacheDir)
+      val meta = reader.getMetadata(doc.sourceUri, doc.metadata.fileSizeBytes)
+      assertEquals(4, meta?.anonBlocksExpandedCount)
+      assertEquals(3, meta?.blocksSkippedMissingHeader)
+      assertEquals(2, meta?.blocksSkippedEmpty)
+      assertEquals(1, meta?.blocksSkippedMaxDepth)
+      assertEquals(1, meta?.blocksSkippedCycle)
+      assertEquals(1, meta?.hatchSplineFallbackCount)
+      assertEquals(2, meta?.hatchSkippedSplineCount)
+      assertEquals(5, meta?.hatchSkippedBoundsCount)
+      assertEquals(7, meta?.hatchSkippedQuotaCount)
+    } finally {
+      cacheDir.deleteRecursively()
+    }
+  }
 }

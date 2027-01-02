@@ -55,6 +55,17 @@ interface DwgGeometrySink {
     patternScale: Double,
     isDouble: Boolean,
   ) = Unit
+  fun onHatchBoundaryEx(
+    layer: String,
+    aciColor: Int,
+    coordsXY: DoubleArray,
+    isSolidFill: Boolean,
+    patternName: String,
+    patternAngleDeg: Double,
+    patternScale: Double,
+    isDouble: Boolean,
+    hasSplineBoundary: Boolean,
+  ) = onHatchBoundary(layer, aciColor, coordsXY, isSolidFill, patternName, patternAngleDeg, patternScale, isDouble)
   fun onSolid(layer: String, aciColor: Int, coordsXY: DoubleArray) = Unit
   fun onHeaderInfo(
     insUnitsCode: Int,
@@ -65,6 +76,17 @@ interface DwgGeometrySink {
     hasValidExtents: Boolean,
   ) = Unit
   fun onDiagnosticSummary(summary: String, blocksExpanded: Int) = Unit
+  fun onSkipBreakdown(
+    blocksSkippedMissingHeader: Int,
+    blocksSkippedEmpty: Int,
+    blocksSkippedMaxDepth: Int,
+    blocksSkippedCycle: Int,
+    anonBlocksExpanded: Int,
+    hatchSplineFallback: Int,
+    hatchSkippedSpline: Int,
+    hatchSkippedBounds: Int,
+    hatchSkippedQuota: Int,
+  ) = Unit
   fun onSummary(unsupportedSkipped: Int, proxySkipped: Int, isExperimentalPartial: Boolean) = Unit
   fun onExtendedSummary(
     unsupportedSkipped: Int,
@@ -116,6 +138,15 @@ class CadDocumentSinkBuilder(
   var unsupportedSkipped = 0; private set
   var proxySkipped = 0; private set
   var blocksExpanded = 0; private set
+  var anonBlocksExpanded = 0; private set
+  var blocksSkippedMissingHeader = 0; private set
+  var blocksSkippedEmpty = 0; private set
+  var blocksSkippedMaxDepth = 0; private set
+  var blocksSkippedCycle = 0; private set
+  var hatchSplineFallback = 0; private set
+  var hatchSkippedSpline = 0; private set
+  var hatchSkippedBounds = 0; private set
+  var hatchSkippedQuota = 0; private set
   var diagnosticSummary = ""; private set
   var isExperimentalPartial = false; private set
 
@@ -146,6 +177,28 @@ class CadDocumentSinkBuilder(
   override fun onDiagnosticSummary(summary: String, blocksExpanded: Int) {
     this.diagnosticSummary = summary
     this.blocksExpanded = blocksExpanded.coerceAtLeast(0)
+  }
+
+  override fun onSkipBreakdown(
+    blocksSkippedMissingHeader: Int,
+    blocksSkippedEmpty: Int,
+    blocksSkippedMaxDepth: Int,
+    blocksSkippedCycle: Int,
+    anonBlocksExpanded: Int,
+    hatchSplineFallback: Int,
+    hatchSkippedSpline: Int,
+    hatchSkippedBounds: Int,
+    hatchSkippedQuota: Int,
+  ) {
+    this.blocksSkippedMissingHeader = blocksSkippedMissingHeader.coerceAtLeast(0)
+    this.blocksSkippedEmpty = blocksSkippedEmpty.coerceAtLeast(0)
+    this.blocksSkippedMaxDepth = blocksSkippedMaxDepth.coerceAtLeast(0)
+    this.blocksSkippedCycle = blocksSkippedCycle.coerceAtLeast(0)
+    this.anonBlocksExpanded = anonBlocksExpanded.coerceAtLeast(0)
+    this.hatchSplineFallback = maxOf(this.hatchSplineFallback, hatchSplineFallback.coerceAtLeast(0))
+    this.hatchSkippedSpline = maxOf(this.hatchSkippedSpline, hatchSkippedSpline.coerceAtLeast(0))
+    this.hatchSkippedBounds = maxOf(this.hatchSkippedBounds, hatchSkippedBounds.coerceAtLeast(0))
+    this.hatchSkippedQuota = maxOf(this.hatchSkippedQuota, hatchSkippedQuota.coerceAtLeast(0))
   }
 
   override fun onLayer(name: String, aciColor: Int, isVisible: Boolean, isFrozen: Boolean) {
@@ -326,6 +379,7 @@ class CadDocumentSinkBuilder(
   override fun onHatchSegment(layer: String, aciColor: Int, x1: Double, y1: Double, x2: Double, y2: Double) {
     if (!isReasonableCoord(x1) || !isReasonableCoord(y1) || !isReasonableCoord(x2) || !isReasonableCoord(y2)) {
       hatchSkipped++
+      hatchSkippedBounds++
       return
     }
     val ext = headerExtents
@@ -335,6 +389,7 @@ class CadDocumentSinkBuilder(
       val dy = y2 - y1
       if (dx * dx + dy * dy > maxSegLen * maxSegLen && maxSegLen > 1.0) {
         hatchSkipped++
+        hatchSkippedBounds++
         return
       }
     }
@@ -343,6 +398,7 @@ class CadDocumentSinkBuilder(
       hatches++
     } else {
       hatchSkipped++
+      hatchSkippedQuota++
     }
   }
 
@@ -379,6 +435,30 @@ class CadDocumentSinkBuilder(
     patternScale: Double,
     isDouble: Boolean,
   ) {
+    onHatchBoundaryEx(
+      layer = layer,
+      aciColor = aciColor,
+      coordsXY = coordsXY,
+      isSolidFill = isSolidFill,
+      patternName = patternName,
+      patternAngleDeg = patternAngleDeg,
+      patternScale = patternScale,
+      isDouble = isDouble,
+      hasSplineBoundary = false,
+    )
+  }
+
+  override fun onHatchBoundaryEx(
+    layer: String,
+    aciColor: Int,
+    coordsXY: DoubleArray,
+    isSolidFill: Boolean,
+    patternName: String,
+    patternAngleDeg: Double,
+    patternScale: Double,
+    isDouble: Boolean,
+    hasSplineBoundary: Boolean,
+  ) {
     if (coordsXY.size < 6) {
       hatchSkipped++
       return
@@ -392,6 +472,7 @@ class CadDocumentSinkBuilder(
       val py = coordsXY[i + 1]
       if (!isReasonableCoord(px) || !isReasonableCoord(py)) {
         hatchSkipped++
+        hatchSkippedBounds++
         return
       }
       if (pts.isNotEmpty() && maxSegLen > 1.0) {
@@ -400,6 +481,7 @@ class CadDocumentSinkBuilder(
         val dy = py - prev.y
         if (dx * dx + dy * dy > maxSegLen * maxSegLen) {
           hatchSkipped++
+          hatchSkippedBounds++
           return
         }
       }
@@ -445,11 +527,14 @@ class CadDocumentSinkBuilder(
       patternScale = safeScale,
       isDoubleHatch = isDouble,
       hasPatternData = hasPatternData,
+      hasSplineBoundary = hasSplineBoundary,
     )
     if (addHatchEntity(fillEntity)) {
+      if (hasSplineBoundary) hatchSplineFallback++
       if (effectiveSolid) solids++ else hatches++
     } else {
       hatchSkipped++
+      hatchSkippedQuota++
     }
   }
 
@@ -462,6 +547,7 @@ class CadDocumentSinkBuilder(
       val py = coordsXY[i + 1]
       if (!isReasonableCoord(px) || !isReasonableCoord(py)) {
         hatchSkipped++
+        hatchSkippedBounds++
         return
       }
       pts.add(PointD(px, py))
@@ -486,11 +572,13 @@ class CadDocumentSinkBuilder(
       patternScale = 0.0,
       isDoubleHatch = false,
       hasPatternData = false,
+      hasSplineBoundary = false,
     )
     if (addHatchEntity(fillEntity)) {
       solids++
     } else {
       hatchSkipped++
+      hatchSkippedQuota++
     }
   }
 
@@ -601,6 +689,15 @@ class CadDocumentSinkBuilder(
     unsupportedSkipped = unsupportedSkipped,
     proxySkipped = proxySkipped,
     blocksExpanded = blocksExpanded,
+    anonBlocksExpanded = anonBlocksExpanded,
+    blocksSkippedMissingHeader = blocksSkippedMissingHeader,
+    blocksSkippedEmpty = blocksSkippedEmpty,
+    blocksSkippedMaxDepth = blocksSkippedMaxDepth,
+    blocksSkippedCycle = blocksSkippedCycle,
+    hatchSplineFallback = hatchSplineFallback,
+    hatchSkippedSpline = hatchSkippedSpline,
+    hatchSkippedBounds = hatchSkippedBounds,
+    hatchSkippedQuota = hatchSkippedQuota,
     diagnosticSummary = diagnosticSummary,
     isExperimentalPartial = isExperimentalPartial,
   )
@@ -643,7 +740,13 @@ class CadDocumentSinkBuilder(
         add("Teşhis: $diagnosticSummary")
       }
       if (hatchSkipped > 0) {
-        add("Tarama kotası/filtre: $hatches hatch, $solids solid alındı ($hatchSkipped sınır segmenti atlandı).")
+        add("Tarama kotası/filtre: $hatches hatch, $solids solid alındı ($hatchSkipped sınır segmenti atlandı; sınır=$hatchSkippedBounds, spline=$hatchSkippedSpline, kota=$hatchSkippedQuota).")
+      }
+      if (hatchSplineFallback > 0) {
+        add("Spline sınırlı $hatchSplineFallback tarama örnekleme/düşük opaklık yedeğiyle çizildi.")
+      }
+      if (blocksSkippedMissingHeader > 0 || blocksSkippedEmpty > 0 || blocksSkippedMaxDepth > 0 || blocksSkippedCycle > 0) {
+        add("Atlanan blok nedenleri: eksik_header=$blocksSkippedMissingHeader, boş=$blocksSkippedEmpty, derinlik=$blocksSkippedMaxDepth, döngü=$blocksSkippedCycle.")
       }
       if (proxySkipped > 0 || unsupportedSkipped > 0) {
         add("Atlanan nesneler: $unsupportedSkipped desteklenmeyen, $proxySkipped proxy.")
@@ -678,6 +781,15 @@ class CadDocumentSinkBuilder(
         solidCount = solids,
         hatchSkippedCount = hatchSkipped,
         blocksExpandedCount = blocksExpanded,
+        anonBlocksExpandedCount = anonBlocksExpanded,
+        blocksSkippedMissingHeader = blocksSkippedMissingHeader,
+        blocksSkippedEmpty = blocksSkippedEmpty,
+        blocksSkippedMaxDepth = blocksSkippedMaxDepth,
+        blocksSkippedCycle = blocksSkippedCycle,
+        hatchSplineFallbackCount = hatchSplineFallback,
+        hatchSkippedSplineCount = hatchSkippedSpline,
+        hatchSkippedBoundsCount = hatchSkippedBounds,
+        hatchSkippedQuotaCount = hatchSkippedQuota,
         diagnosticSummary = diagnosticSummary,
         warnings = warnings,
         quadtreeStats = spatialIndex.stats,

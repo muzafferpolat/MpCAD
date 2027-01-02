@@ -282,6 +282,7 @@ sealed class CadEntity {
     val patternScale: Double = 0.0,
     val isDoubleHatch: Boolean = false,
     val hasPatternData: Boolean = false,
+    val hasSplineBoundary: Boolean = false,
   ) : CadEntity() {
     override val isFineDetail: Boolean = true
     override val bounds: RectD = RectD.fromPoints(loop)
@@ -357,6 +358,15 @@ data class CadMetadata(
   val solidCount: Int = 0,
   val hatchSkippedCount: Int = 0,
   val blocksExpandedCount: Int = 0,
+  val anonBlocksExpandedCount: Int = 0,
+  val blocksSkippedMissingHeader: Int = 0,
+  val blocksSkippedEmpty: Int = 0,
+  val blocksSkippedMaxDepth: Int = 0,
+  val blocksSkippedCycle: Int = 0,
+  val hatchSplineFallbackCount: Int = 0,
+  val hatchSkippedSplineCount: Int = 0,
+  val hatchSkippedBoundsCount: Int = 0,
+  val hatchSkippedQuotaCount: Int = 0,
   val diagnosticSummary: String = "",
   val loadedFromCache: Boolean = false,
   val warnings: List<String> = emptyList(),

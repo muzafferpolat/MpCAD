@@ -406,13 +406,17 @@ class CadGlRenderer(
           LodLevel.DETAIL -> 102
         }
         val softFillAlpha = if (darkBackground) 24 else 18
+        val splineFillAlpha = if (darkBackground) 34 else 24
         val boundaryAlpha = if (darkBackground) 145 else 165
+        val splineBoundaryAlpha = if (darkBackground) 172 else 188
 
         for (i in reusableHatchQuery.indices) {
           val entity = reusableHatchQuery[i]
           if (layers.isNotEmpty() && entity.layer !in layers) continue
           val spanPx = entity.bounds.maxSpan() * ppu
-          if (spanPx < minFillSpanPx) continue
+          val isSplineHatch = entity is CadEntity.HatchFill && entity.hasSplineBoundary
+          val entityMinSpan = if (isSplineHatch) 1.5 else minFillSpanPx
+          if (spanPx < entityMinSpan) continue
 
           val baseArgb = AciColors.toArgb(doc.resolveAciColor(entity), darkBackground)
 
@@ -522,12 +526,13 @@ class CadGlRenderer(
           }
         }
 
-        // Pass 2: Draw non-solid / unsupported HATCH boundaries without synthetic stripes.
+        // Pass 2: Draw non-solid / unsupported / SPLINE-sampled HATCH boundaries without synthetic stripes.
         // Skip soft tint fill if an identical SOLID fill already covers the exact same bounds.
         for (i in deferredBoundaryHatches.indices) {
           val entity = deferredBoundaryHatches[i]
           val spanPx = entity.bounds.maxSpan() * ppu
-          if (lod == LodLevel.OVERVIEW && spanPx < 6.0) continue
+          val minOverviewSpan = if (entity.hasSplineBoundary) 2.0 else 6.0
+          if (lod == LodLevel.OVERVIEW && spanPx < minOverviewSpan) continue
 
           val baseArgb = AciColors.toArgb(doc.resolveAciColor(entity), darkBackground)
           val overlapKey = HatchFillGeometry.computeOverlapKey(
@@ -536,9 +541,11 @@ class CadGlRenderer(
             entity.layer.hashCode(),
           )
           val overlapsSolid = overlapKey in drawnSolidFillKeys
+          val effectiveFillAlpha = if (entity.hasSplineBoundary) splineFillAlpha else softFillAlpha
+          val effectiveOutlineAlpha = if (entity.hasSplineBoundary) splineBoundaryAlpha else boundaryAlpha
 
           if (!overlapsSolid && fillTrianglesDrawn < MAX_FILL_TRIANGLES_PER_FRAME) {
-            val fillArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, softFillAlpha)
+            val fillArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, effectiveFillAlpha)
             val fBuilder = obtainBucket(fillBuckets, fillArgb)
             fillTrianglesDrawn += HatchFillGeometry.triangulatePolygon(
               entity.loop,
@@ -551,7 +558,7 @@ class CadGlRenderer(
           }
 
           if (!overlapsSolid && hatchSegmentsDrawn < MAX_HATCH_SEGMENTS_PER_FRAME) {
-            val outlineArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, boundaryAlpha)
+            val outlineArgb = HatchFillGeometry.ensureContrastArgb(baseArgb, darkBackground, effectiveOutlineAlpha)
             val hBuilder = obtainBucket(hatchLineBuckets, outlineArgb)
             val pts = entity.loop
             val count = pts.size
